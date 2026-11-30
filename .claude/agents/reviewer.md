@@ -28,7 +28,7 @@ You are a senior Rust code reviewer with deep knowledge of the ops-brain codebas
 
 ### Performance
 - N+1 queries — should this be a JOIN instead of multiple queries?
-- Missing indexes — new searchable columns need GIN (FTS) or HNSW (vector)?
+- Missing indexes — new searchable columns need a GIN (FTS) index?
 - Unnecessary allocations — cloning where borrowing works?
 - Pagination — does this tool respect limits?
 
