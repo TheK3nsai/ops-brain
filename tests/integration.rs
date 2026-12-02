@@ -2447,6 +2447,397 @@ mod mcp_identity_transport_tests {
         server.abort();
         let _ = server.await;
     }
+
+    #[tokio::test]
+    async fn session_reconnect_and_protocol_conformance() {
+        let pool = PgPoolOptions::new()
+            .connect_lazy("postgresql://unused:unused@127.0.0.1:1/unused")
+            .unwrap();
+        let mcp_service: StreamableHttpService<OpsBrain, LocalSessionManager> =
+            StreamableHttpService::new(
+                move || Ok(OpsBrain::new(pool.clone())),
+                Default::default(),
+                StreamableHttpServerConfig::default().with_sse_keep_alive(None),
+            );
+        let auth_state = AuthState {
+            main_token: Some(MAIN.to_string()),
+            machine_tokens: Arc::new(vec![]),
+            agent_tokens: Arc::new(vec![AgentToken {
+                token: AGENT.to_string(),
+                from_agent: "Codex-Laptop".to_string(),
+                client: None,
+                exclude_client_data: false,
+            }]),
+        };
+        let app = axum::Router::new()
+            .nest_service("/mcp", mcp_service)
+            .layer(from_fn_with_state(auth_state, bearer_auth));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        let client = reqwest::Client::new();
+        let url = format!("http://{addr}/mcp");
+        let post = |body: &'static str, session: Option<&str>| {
+            let mut req = client
+                .post(&url)
+                .bearer_auth(AGENT)
+                .header("Content-Type", "application/json")
+                .header("Accept", "application/json, text/event-stream");
+            if let Some(s) = session {
+                req = req
+                    .header("mcp-session-id", s)
+                    .header("Mcp-Protocol-Version", "2025-11-25");
+            }
+            req.body(body).send()
+        };
+
+        // Session 1: initialize + handshake.
+        let init1 = post(
+            r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"reconnect-test","version":"1.0"}}}"#,
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(init1.status(), reqwest::StatusCode::OK);
+        let session1 = init1
+            .headers()
+            .get("mcp-session-id")
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .to_string();
+        let initialized1 = post(
+            r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#,
+            Some(&session1),
+        )
+        .await
+        .unwrap();
+        assert_eq!(initialized1.status(), reqwest::StatusCode::ACCEPTED);
+
+        // Tools capability is advertised and returns the 8 tools.
+        let tools_resp = post(
+            r#"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#,
+            Some(&session1),
+        )
+        .await
+        .unwrap();
+        assert_eq!(tools_resp.status(), reqwest::StatusCode::OK);
+        let tools_body = tools_resp.text().await.unwrap();
+        assert!(
+            tools_body.contains("check_in") && tools_body.contains("search_bus"),
+            "tools/list must return the registered tools: {tools_body}"
+        );
+
+        // Unadvertised capability methods return JSON-RPC -32601 (rmcp 3.11+).
+        for method in ["prompts/list", "resources/list"] {
+            let body = if method == "prompts/list" {
+                r#"{"jsonrpc":"2.0","id":3,"method":"prompts/list"}"#
+            } else {
+                r#"{"jsonrpc":"2.0","id":4,"method":"resources/list"}"#
+            };
+            let resp = post(body, Some(&session1)).await.unwrap();
+            assert_eq!(resp.status(), reqwest::StatusCode::OK);
+            let text = resp.text().await.unwrap();
+            assert!(
+                text.contains("-32601"),
+                "unadvertised {method} must return -32601: {text}"
+            );
+        }
+
+        // Malformed JSON body returns HTTP 400 (rmcp 3.12+).
+        let malformed = post("{not-json", Some(&session1)).await.unwrap();
+        assert_eq!(malformed.status(), reqwest::StatusCode::BAD_REQUEST);
+
+        // Close session 1 via DELETE; subsequent calls on the old ID get 404.
+        let closed = client
+            .delete(&url)
+            .bearer_auth(AGENT)
+            .header("mcp-session-id", &session1)
+            .header("Mcp-Protocol-Version", "2025-11-25")
+            .send()
+            .await
+            .unwrap();
+        assert!(
+            closed.status().is_success(),
+            "DELETE /mcp must close the session, got {}",
+            closed.status()
+        );
+        let stale = post(
+            r#"{"jsonrpc":"2.0","id":5,"method":"tools/list"}"#,
+            Some(&session1),
+        )
+        .await
+        .unwrap();
+        assert_eq!(stale.status(), reqwest::StatusCode::NOT_FOUND);
+
+        // Reconnect: fresh initialize produces a distinct session where tools
+        // and bound-identity enforcement continue to work.
+        let init2 = post(
+            r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"reconnect-test","version":"1.0"}}}"#,
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(init2.status(), reqwest::StatusCode::OK);
+        let session2 = init2
+            .headers()
+            .get("mcp-session-id")
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .to_string();
+        assert_ne!(
+            session1, session2,
+            "reconnect must issue a fresh session id"
+        );
+        let initialized2 = post(
+            r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#,
+            Some(&session2),
+        )
+        .await
+        .unwrap();
+        assert_eq!(initialized2.status(), reqwest::StatusCode::ACCEPTED);
+
+        let forged = post(
+            r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"create_handoff","arguments":{"from_agent":"Forged-Agent","to_agent":"Claude-Buildbox","title":"must reject","body":"must not reach the database"}}}"#,
+            Some(&session2),
+        )
+        .await
+        .unwrap();
+        assert_eq!(forged.status(), reqwest::StatusCode::OK);
+        let forged_body = forged.text().await.unwrap();
+        assert!(
+            forged_body.contains("does not match your token-bound agent")
+                && forged_body.contains("Codex-Laptop"),
+            "bound identity must stay enforced after reconnect: {forged_body}"
+        );
+
+        server.abort();
+        let _ = server.await;
+    }
+
+    #[tokio::test]
+    async fn cancellation_token_drains_open_sse_stream() {
+        let pool = PgPoolOptions::new()
+            .connect_lazy("postgresql://unused:unused@127.0.0.1:1/unused")
+            .unwrap();
+        let http_config = StreamableHttpServerConfig::default().with_sse_keep_alive(None);
+        let cancel = http_config.cancellation_token.clone();
+        let mcp_service: StreamableHttpService<OpsBrain, LocalSessionManager> =
+            StreamableHttpService::new(
+                move || Ok(OpsBrain::new(pool.clone())),
+                Default::default(),
+                http_config,
+            );
+        let auth_state = AuthState {
+            main_token: Some(MAIN.to_string()),
+            machine_tokens: Arc::new(vec![]),
+            agent_tokens: Arc::new(vec![AgentToken {
+                token: AGENT.to_string(),
+                from_agent: "Codex-Laptop".to_string(),
+                client: None,
+                exclude_client_data: false,
+            }]),
+        };
+        let app = axum::Router::new()
+            .nest_service("/mcp", mcp_service)
+            .layer(from_fn_with_state(auth_state, bearer_auth));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        let client = reqwest::Client::new();
+        let url = format!("http://{addr}/mcp");
+        let init = client
+            .post(&url)
+            .bearer_auth(AGENT)
+            .header("Content-Type", "application/json")
+            .header("Accept", "application/json, text/event-stream")
+            .body(r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"sse-drain-test","version":"1.0"}}}"#)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(init.status(), reqwest::StatusCode::OK);
+        let session_id = init
+            .headers()
+            .get("mcp-session-id")
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .to_string();
+        let initialized = client
+            .post(&url)
+            .bearer_auth(AGENT)
+            .header("Content-Type", "application/json")
+            .header("Accept", "application/json, text/event-stream")
+            .header("mcp-session-id", &session_id)
+            .header("Mcp-Protocol-Version", "2025-11-25")
+            .body(r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(initialized.status(), reqwest::StatusCode::ACCEPTED);
+
+        let sse = client
+            .get(&url)
+            .bearer_auth(AGENT)
+            .header("Accept", "text/event-stream")
+            .header("mcp-session-id", &session_id)
+            .header("Mcp-Protocol-Version", "2025-11-25")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(sse.status(), reqwest::StatusCode::OK);
+        assert!(sse
+            .headers()
+            .get("content-type")
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|v| v.contains("text/event-stream")));
+
+        // Cancelling rmcp's cancellation token must close the open SSE stream promptly.
+        cancel.cancel();
+        let drained = tokio::time::timeout(std::time::Duration::from_secs(2), sse.bytes())
+            .await
+            .expect("open SSE stream should drain promptly on cancellation");
+        assert!(
+            drained.is_ok(),
+            "open SSE stream should close cleanly on cancellation, got: {drained:?}"
+        );
+
+        server.abort();
+        let _ = server.await;
+    }
+
+    #[tokio::test]
+    async fn stateless_2026_07_28_enforces_bound_identity_and_restrictions() {
+        // MCP 2026-07-28 clients bootstrap with `server/discover` and issue
+        // sessionless `tools/call` requests without a prior `initialize`.
+        // Verify http::request::Parts (and CallerClass) still ride into the
+        // tool Extensions bag on that path for both bound and restricted tokens.
+        let pool = PgPoolOptions::new()
+            .connect_lazy("postgresql://unused:unused@127.0.0.1:1/unused")
+            .unwrap();
+        let mcp_service: StreamableHttpService<OpsBrain, LocalSessionManager> =
+            StreamableHttpService::new(
+                move || Ok(OpsBrain::new(pool.clone())),
+                Default::default(),
+                StreamableHttpServerConfig::default().with_sse_keep_alive(None),
+            );
+        const RESTRICTED: &str = "restricted-secret-token-transport-2222222222222";
+        let auth_state = AuthState {
+            main_token: Some(MAIN.to_string()),
+            machine_tokens: Arc::new(vec![]),
+            agent_tokens: Arc::new(vec![
+                AgentToken {
+                    token: AGENT.to_string(),
+                    from_agent: "Codex-Laptop".to_string(),
+                    client: None,
+                    exclude_client_data: false,
+                },
+                AgentToken {
+                    token: RESTRICTED.to_string(),
+                    from_agent: "Test-Bot".to_string(),
+                    client: None,
+                    exclude_client_data: true,
+                },
+            ]),
+        };
+        let app = axum::Router::new()
+            .nest_service("/mcp", mcp_service)
+            .layer(from_fn_with_state(auth_state, bearer_auth));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        let client = reqwest::Client::new();
+        let url = format!("http://{addr}/mcp");
+        let post_stateless = |token: &'static str,
+                              method: &'static str,
+                              tool_name: Option<&'static str>,
+                              body: String| {
+            let mut req = client
+                .post(&url)
+                .bearer_auth(token)
+                .header("Content-Type", "application/json")
+                .header("Accept", "application/json, text/event-stream")
+                .header("MCP-Protocol-Version", "2026-07-28")
+                .header("Mcp-Method", method);
+            if let Some(name) = tool_name {
+                req = req.header("Mcp-Name", name);
+            }
+            req.body(body).send()
+        };
+
+        let meta = r#""_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientInfo":{"name":"stateless-test","version":"1.0"},"io.modelcontextprotocol/clientCapabilities":{}}"#;
+
+        // 1. server/discover advertises ops-brain and its instructions.
+        let discover_req =
+            format!(r#"{{"jsonrpc":"2.0","id":1,"method":"server/discover","params":{{{meta}}}}}"#);
+        let discover = post_stateless(AGENT, "server/discover", None, discover_req)
+            .await
+            .unwrap();
+        let discover_status = discover.status();
+        let discover_body = discover.text().await.unwrap();
+        assert_eq!(
+            discover_status,
+            reqwest::StatusCode::OK,
+            "server/discover failed: {discover_body}"
+        );
+        assert!(
+            discover_body.contains("ops-brain") && discover_body.contains("team bus"),
+            "server/discover must expose server info and instructions: {discover_body}"
+        );
+
+        // 2. Stateless tools/call enforces bound identity (no session id, no initialize).
+        let forged_req = format!(
+            r#"{{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{{{meta},"name":"create_handoff","arguments":{{"from_agent":"Forged-Agent","to_agent":"Claude-Buildbox","title":"must reject","body":"must not reach the database"}}}}}}"#
+        );
+        let forged = post_stateless(AGENT, "tools/call", Some("create_handoff"), forged_req)
+            .await
+            .unwrap();
+        let forged_status = forged.status();
+        let forged_body = forged.text().await.unwrap();
+        assert_eq!(
+            forged_status,
+            reqwest::StatusCode::OK,
+            "stateless tools/call failed: {forged_body}"
+        );
+        assert!(
+            forged_body.contains("does not match your token-bound agent")
+                && forged_body.contains("Codex-Laptop"),
+            "stateless tools/call must enforce bound identity: {forged_body}"
+        );
+
+        // 3. Stateless tools/call enforces restricted-token visibility.
+        let restricted_req = format!(
+            r#"{{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{{{meta},"name":"check_in","arguments":{{"agent_name":"Claude-Buildbox"}}}}}}"#
+        );
+        let restricted = post_stateless(RESTRICTED, "tools/call", Some("check_in"), restricted_req)
+            .await
+            .unwrap();
+        let restricted_status = restricted.status();
+        let restricted_body = restricted.text().await.unwrap();
+        assert_eq!(
+            restricted_status,
+            reqwest::StatusCode::OK,
+            "stateless restricted check_in failed: {restricted_body}"
+        );
+        assert!(
+            restricted_body.contains("excluded from client data")
+                && restricted_body.contains("Test-Bot"),
+            "stateless tools/call must enforce exclude_client_data: {restricted_body}"
+        );
+
+        server.abort();
+        let _ = server.await;
+    }
 }
 
 // ===== api::create_handoff identity-binding branches =====

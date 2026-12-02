@@ -4,6 +4,23 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+### Changed
+
+- **`rmcp` 3.9.0 → 3.12.1** (preserving a single `http` 1.4.0 crate across
+  `axum` and `rmcp`): unadvertised capability methods (`prompts/list`,
+  `resources/list`, `resources/templates/list`, `completion/complete`) now
+  return JSON-RPC `-32601` instead of empty success, malformed Streamable HTTP
+  bodies return HTTP `400`, completed request SSE caches are retained for
+  resume, and pre-init client notifications received before the first
+  committing request are tolerated. Also updates `pin-project-lite`
+  `0.2.17` → `0.2.19` off the yanked release.
+
+### Fixed
+
+- `scripts/test-oauth-flow.py` now counts authenticated `server/discover`
+  handshakes alongside legacy `initialize`, keeping the native Claude Code
+  persisted-grant reconnect check working with MCP `2026-07-28` clients.
+
 ## [8.2.0] — 2026-11-26
 
 ### Fixed

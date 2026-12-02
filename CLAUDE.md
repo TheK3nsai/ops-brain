@@ -1,6 +1,6 @@
 # ops-brain
 
-Rust MCP server for cross-agent coordination. Rust 2021, rmcp 3.9, PostgreSQL 18 via sqlx, stdio/HTTP transport.
+Rust MCP server for cross-agent coordination. Rust 2021, rmcp 3.12, PostgreSQL 18 via sqlx, stdio/HTTP transport.
 
 **Scope: a small team bus.** The MCP surface is handoffs, check-in, and a full-text search over handoffs; machine ingestion, wake polling, and stateless briefings use narrow REST endpoints; an optional read-only web view for the operator (`src/reader`, `docs/reader.md`) runs on its own listener. Inventory, incidents, monitoring, ticketing, and a knowledge store are out of scope by design: hard stops and rationale in `ROADMAP.md`, shipped history in `CHANGELOG.md`.
 
