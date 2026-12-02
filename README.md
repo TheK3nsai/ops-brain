@@ -188,7 +188,7 @@ The server reads only the names above. Other `OPS_BRAIN_*` names in this repo ar
 | Component | Choice |
 |-----------|--------|
 | Language | Rust 2021 |
-| MCP SDK | [rmcp](https://github.com/modelcontextprotocol/rust-sdk) 3.9 |
+| MCP SDK | [rmcp](https://github.com/modelcontextprotocol/rust-sdk) 3.12 |
 | Database | PostgreSQL 18 via sqlx (runtime queries) |
 | Search | PostgreSQL full-text (`tsvector`) over handoff titles and bodies |
 | Transport | stdio, or streamable HTTP on axum |

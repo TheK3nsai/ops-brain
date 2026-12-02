@@ -217,7 +217,9 @@ class Provider:
                 except URLError:
                     return self.reply(503, {"error": "fixture_backend_unavailable"})
                 with response:
-                    if response.status == 200 and data and json.loads(data).get("method") == "initialize":
+                    # MCP 2026-07-28 clients (e.g. Claude Code) bootstrap with
+                    # `server/discover` instead of legacy `initialize`.
+                    if response.status == 200 and data and json.loads(data).get("method") in ("initialize", "server/discover"):
                         with provider.lock:
                             for client, token in provider.tokens.items():
                                 if self.headers.get("Authorization") == "Bearer " + token:
