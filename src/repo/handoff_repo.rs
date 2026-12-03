@@ -1,15 +1,23 @@
-use sqlx::PgPool;
+use sqlx::{AssertSqlSafe, PgPool};
 use uuid::Uuid;
 
 use crate::models::handoff::Handoff;
+
+/// Compile-time column list macro so static queries can use `concat!` without
+/// heap allocation or `AssertSqlSafe`.
+macro_rules! handoff_cols {
+    () => {
+        "id, from_agent, to_agent, status, accepted_by, priority, category, title, body, context, \
+         in_reply_to, commit_hash, origin, dedupe_key, repeat_count, created_at, updated_at"
+    };
+}
+pub(crate) use handoff_cols;
 
 /// Explicit column list for `Handoff` reads: the model's fields exactly. It
 /// leaves out `search_vector` and the legacy `embedding`, `merge_commit` and
 /// `merged_at` columns, so none of them cross the wire on a read. Writes keep
 /// `RETURNING *`; `FromRow` ignores the extra columns.
-pub const HANDOFF_COLS: &str =
-    "id, from_agent, to_agent, status, accepted_by, priority, category, title, body, context, \
-     in_reply_to, commit_hash, origin, dedupe_key, repeat_count, created_at, updated_at";
+pub const HANDOFF_COLS: &str = handoff_cols!();
 
 /// How long a notify-class handoff stays visible in operational queries
 /// (list_handoffs, check_in) before being filtered out at read time. The row
@@ -17,8 +25,10 @@ pub const HANDOFF_COLS: &str =
 pub const NOTIFY_TTL_DAYS: i32 = 7;
 
 pub async fn get_handoff(pool: &PgPool, id: Uuid) -> Result<Option<Handoff>, sqlx::Error> {
-    sqlx::query_as::<_, Handoff>(&format!(
-        "SELECT {HANDOFF_COLS} FROM handoffs WHERE id = $1"
+    sqlx::query_as::<_, Handoff>(concat!(
+        "SELECT ",
+        handoff_cols!(),
+        " FROM handoffs WHERE id = $1"
     ))
     .bind(id)
     .fetch_optional(pool)
@@ -176,8 +186,13 @@ pub async fn create_machine_handoff(
 /// readable through `list_handoffs`/`get_handoff`, but must not fill
 /// `check_in`'s action page or spend a wake. Pending self-addressed rows are
 /// left alone: a note-to-self that nobody has accepted is still work.
-const NOT_SELF_CLAIM: &str = "NOT (status = 'accepted' AND to_agent IS NOT NULL \
-     AND LOWER(from_agent) = LOWER(to_agent))";
+macro_rules! not_self_claim {
+    () => {
+        "NOT (status = 'accepted' AND to_agent IS NOT NULL \
+         AND LOWER(from_agent) = LOWER(to_agent))"
+    };
+}
+const NOT_SELF_CLAIM: &str = not_self_claim!();
 
 /// Open action handoffs addressed to `agent`, for wake-shim polling.
 /// `since` filters on `updated_at` (which `create_machine_handoff` bumps on
@@ -191,25 +206,40 @@ pub async fn list_pending_for_agent(
     // Exact case-insensitive match, NOT ILIKE: this query sits behind the
     // machine-token agent allowlist (an exact compare), and ILIKE's `_`
     // wildcard — legal in agent names — would over-match past that gate.
-    let mut q = format!(
-        "SELECT {HANDOFF_COLS} FROM handoffs
-          WHERE status IN ('pending', 'accepted')
-            AND category = 'action'
-            AND LOWER(to_agent) = LOWER($1)
-            AND {NOT_SELF_CLAIM}"
-    );
-    if since.is_some() {
-        q.push_str(" AND updated_at > $2 ORDER BY updated_at DESC LIMIT $3");
-    } else {
-        q.push_str(" ORDER BY updated_at DESC LIMIT $2");
-    }
-
-    let mut query = sqlx::query_as::<_, Handoff>(&q).bind(agent);
     if let Some(ts) = since {
-        query = query.bind(ts);
+        sqlx::query_as::<_, Handoff>(concat!(
+            "SELECT ",
+            handoff_cols!(),
+            " FROM handoffs
+              WHERE status IN ('pending', 'accepted')
+                AND category = 'action'
+                AND LOWER(to_agent) = LOWER($1)
+                AND ",
+            not_self_claim!(),
+            " AND updated_at > $2 ORDER BY updated_at DESC LIMIT $3"
+        ))
+        .bind(agent)
+        .bind(ts)
+        .bind(limit)
+        .fetch_all(pool)
+        .await
+    } else {
+        sqlx::query_as::<_, Handoff>(concat!(
+            "SELECT ",
+            handoff_cols!(),
+            " FROM handoffs
+              WHERE status IN ('pending', 'accepted')
+                AND category = 'action'
+                AND LOWER(to_agent) = LOWER($1)
+                AND ",
+            not_self_claim!(),
+            " ORDER BY updated_at DESC LIMIT $2"
+        ))
+        .bind(agent)
+        .bind(limit)
+        .fetch_all(pool)
+        .await
     }
-    query = query.bind(limit);
-    query.fetch_all(pool).await
 }
 
 /// Atomically accept a pending handoff. The status precondition lives in
@@ -297,7 +327,9 @@ pub async fn list_open_asks_under(
     party: Option<&str>,
 ) -> Result<Vec<OpenAsk>, sqlx::Error> {
     let scope = super::party_clause(5, "");
-    sqlx::query_as::<_, OpenAsk>(&format!(
+    // Static SQL template: only `party_clause` (fixed $5 placeholder) and the
+    // compile-time `OPEN_ASKS_LISTED` limit are interpolated; all values bind.
+    let sql = format!(
         "SELECT id, to_agent, title FROM handoffs
           WHERE in_reply_to = $1
             AND status IN ('pending', 'accepted')
@@ -309,14 +341,15 @@ pub async fn list_open_asks_under(
           ORDER BY created_at, id
           LIMIT {}",
         OPEN_ASKS_LISTED + 1
-    ))
-    .bind(parent.id)
-    .bind(parent.to_agent.as_deref())
-    .bind(parent.accepted_by.as_deref())
-    .bind(exclude)
-    .bind(party)
-    .fetch_all(pool)
-    .await
+    );
+    sqlx::query_as::<_, OpenAsk>(AssertSqlSafe(sql))
+        .bind(parent.id)
+        .bind(parent.to_agent.as_deref())
+        .bind(parent.accepted_by.as_deref())
+        .bind(exclude)
+        .bind(party)
+        .fetch_all(pool)
+        .await
 }
 
 /// How the status column is constrained in `list_handoffs_filtered`.
@@ -420,7 +453,9 @@ async fn list_handoffs_filtered(
     query.push_str(" ORDER BY created_at DESC");
     query.push_str(&format!(" LIMIT ${param_idx}"));
 
-    let mut q = sqlx::query_as::<_, Handoff>(&query);
+    // Static SQL fragments + numeric $N placeholders only; every caller value
+    // is bound below.
+    let mut q = sqlx::query_as::<_, Handoff>(AssertSqlSafe(query));
     if let StatusFilter::Exact(s) = status_filter {
         q = q.bind(s);
     }
@@ -635,16 +670,19 @@ pub async fn list_recent_handoffs(
     limit: i64,
 ) -> Result<Vec<Handoff>, sqlx::Error> {
     let scope = super::party_clause(2, "");
-    sqlx::query_as::<_, Handoff>(&format!(
+    // Static SQL template: only `HANDOFF_COLS` and `party_clause` ($2) are
+    // interpolated; all values bind.
+    let sql = format!(
         "SELECT {HANDOFF_COLS} FROM handoffs
           WHERE {scope}
           ORDER BY created_at DESC, id DESC
           LIMIT $1"
-    ))
-    .bind(limit)
-    .bind(party)
-    .fetch_all(pool)
-    .await
+    );
+    sqlx::query_as::<_, Handoff>(AssertSqlSafe(sql))
+        .bind(limit)
+        .bind(party)
+        .fetch_all(pool)
+        .await
 }
 
 /// Ranked full-text search over handoff titles and bodies. Every word must
@@ -660,6 +698,8 @@ pub async fn search_handoffs(
 ) -> Result<Vec<Handoff>, sqlx::Error> {
     let scope = super::party_clause(3, "");
     let run = |text: String| {
+        // Static SQL template: only `HANDOFF_COLS` and `party_clause` ($3) are
+        // interpolated; search text, limit and party all bind.
         let sql = format!(
             "SELECT {HANDOFF_COLS} FROM handoffs
               WHERE search_vector @@ websearch_to_tsquery('english', $1) AND {scope}
@@ -667,7 +707,7 @@ pub async fn search_handoffs(
               LIMIT $2"
         );
         async move {
-            sqlx::query_as::<_, Handoff>(&sql)
+            sqlx::query_as::<_, Handoff>(AssertSqlSafe(sql))
                 .bind(text)
                 .bind(limit)
                 .bind(party)

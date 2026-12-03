@@ -123,8 +123,5 @@ jobs:
         run: cargo install cargo-audit --locked
 
       - name: Run cargo audit
-        # RUSTSEC-2023-0071: rsa crate timing side-channel (Marvin Attack).
-        # No fix available upstream. Transitive dep via sqlx-mysql (unused — we use PostgreSQL only).
-        # RUSTSEC-2026-0459: libsqlite3-sys SQLite CVE. Lockfile-only via sqlx (SQLite driver never compiled);
-        # sqlx 0.8.x pins ^0.30.1 (0.9+ upgrade tracked in TODO.md). Reasoning in audit.toml.
-        run: cargo audit --ignore RUSTSEC-2023-0071 --ignore RUSTSEC-2026-0459
+        # Reasoning for any active --ignore flags lives in audit.toml (none currently).
+        run: cargo audit
