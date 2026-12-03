@@ -4,7 +4,7 @@ use clap::Parser;
 #[command(name = "ops-brain", about = "Team handoff bus MCP server")]
 pub struct Config {
     /// Database connection URL
-    #[arg(long, env = "DATABASE_URL")]
+    #[arg(long, env = "DATABASE_URL", hide_env_values = true)]
     pub database_url: String,
 
     /// Transport mode: stdio or http
@@ -16,7 +16,7 @@ pub struct Config {
     pub listen: String,
 
     /// Auth token (for http transport)
-    #[arg(long, env = "OPS_BRAIN_AUTH_TOKEN")]
+    #[arg(long, env = "OPS_BRAIN_AUTH_TOKEN", hide_env_values = true)]
     pub auth_token: Option<String>,
 
     /// Explicitly serve HTTP without authentication. Without this flag, a
@@ -31,7 +31,7 @@ pub struct Config {
     ///    "agents":["Claude-Example"],"scopes":["create","read"]}]`
     /// Each token is limited to `POST /api/handoff` ("create" scope) and/or
     /// `GET /api/pending` ("read" scope) for the listed agents — never /mcp.
-    #[arg(long, env = "OPS_BRAIN_MACHINE_TOKENS")]
+    #[arg(long, env = "OPS_BRAIN_MACHINE_TOKENS", hide_env_values = true)]
     pub machine_tokens: Option<String>,
 
     /// Per-agent tokens for interactive MCP sessions (http only).
@@ -41,11 +41,11 @@ pub struct Config {
     /// with its `from_agent` bound server-side: MCP write tools reject a
     /// mismatching claimed identity. The main bearer stays unbound as operator
     /// break-glass. Secrets must be distinct from the main and machine tokens.
-    #[arg(long, env = "OPS_BRAIN_AGENT_TOKENS")]
+    #[arg(long, env = "OPS_BRAIN_AGENT_TOKENS", hide_env_values = true)]
     pub agent_tokens: Option<String>,
 
     /// Optional external OAuth resource-server config (JSON); see docs/oauth.md.
-    #[arg(long, env = "OPS_BRAIN_OAUTH_CONFIG")]
+    #[arg(long, env = "OPS_BRAIN_OAUTH_CONFIG", hide_env_values = true)]
     pub oauth_config: Option<String>,
 
     /// Canonical public HTTPS MCP URL used for OAuth resource discovery.
@@ -71,7 +71,7 @@ pub struct Config {
 
     /// Password the reader asks for over HTTP Basic authentication (any
     /// username). Required unless the reader listens on a loopback address.
-    #[arg(long, env = "OPS_BRAIN_READER_TOKEN")]
+    #[arg(long, env = "OPS_BRAIN_READER_TOKEN", hide_env_values = true)]
     pub reader_token: Option<String>,
 
     /// Slug whose open queue is the reader's inbox. Defaults to `Operator`,
@@ -130,6 +130,40 @@ mod tests {
             assert!(
                 !compose.contains(NEVER_IN_COMPOSE),
                 "{NEVER_IN_COMPOSE} must never appear in {file}, comments included"
+            );
+        }
+    }
+
+    // clap prints `[env: VAR=value]` for any env-backed arg unless
+    // hide_env_values is set. Secret-bearing args must hide the value so
+    // `ops-brain --help` cannot leak live credentials (Dec 3 prod incident).
+    #[test]
+    fn secret_env_values_are_hidden_from_help() {
+        use clap::CommandFactory;
+
+        const SECRET_ENVS: &[&str] = &[
+            "DATABASE_URL",
+            "OPS_BRAIN_AUTH_TOKEN",
+            "OPS_BRAIN_MACHINE_TOKENS",
+            "OPS_BRAIN_AGENT_TOKENS",
+            "OPS_BRAIN_OAUTH_CONFIG",
+            "OPS_BRAIN_READER_TOKEN",
+        ];
+
+        let mut cmd = Config::command();
+        let help = cmd.render_help().to_string();
+        for name in SECRET_ENVS {
+            let arg = cmd
+                .get_arguments()
+                .find(|a| a.get_env().is_some_and(|e| e == *name))
+                .unwrap_or_else(|| panic!("missing env arg {name}"));
+            assert!(
+                arg.is_hide_env_values_set(),
+                "{name} must set hide_env_values so --help cannot print a live secret"
+            );
+            assert!(
+                help.contains(name),
+                "{name} should still be documented in --help"
             );
         }
     }
