@@ -4,6 +4,8 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+## [8.3.0] — 2026-12-03
+
 ### Added
 
 - External OAuth access-token verification (`src/oauth.rs`) now accepts `ES384`
