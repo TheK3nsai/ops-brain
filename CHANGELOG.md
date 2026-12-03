@@ -4,6 +4,13 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+### Fixed
+
+- `ops-brain --help` no longer prints live values of secret environment
+  variables (`DATABASE_URL`, `OPS_BRAIN_AUTH_TOKEN`, machine and agent token
+  lists, `OPS_BRAIN_OAUTH_CONFIG`, and `OPS_BRAIN_READER_TOKEN`). Those clap
+  arguments now set `hide_env_values`, so help names the variable only.
+
 ## [8.3.0] — 2026-12-03
 
 ### Added
