@@ -267,9 +267,12 @@ impl OAuthState {
             .connect_timeout(Duration::from_secs(3))
             .timeout(Duration::from_secs(5));
         if let Some(pem) = &config.jwks_ca_pem {
-            let certificate = reqwest::Certificate::from_pem(pem.as_bytes())
+            let certificates = reqwest::Certificate::from_pem_bundle(pem.as_bytes())
                 .map_err(|_| "OAuth JWKS CA must be a PEM certificate".to_string())?;
-            http = http.add_root_certificate(certificate);
+            if certificates.is_empty() {
+                return Err("OAuth JWKS CA must be a PEM certificate".into());
+            }
+            http = http.tls_certs_merge(certificates);
         }
         let http = http
             .build()
@@ -352,8 +355,8 @@ impl OAuthState {
             return Err(OAuthError::InvalidToken);
         }
         let header = decode_header(token).map_err(|_| OAuthError::InvalidToken)?;
-        // jsonwebtoken ignores unknown JOSE header fields. We implement no
-        // critical extensions (including detached/unencoded payloads), so
+        // Defense in depth alongside jsonwebtoken's header checks: we implement
+        // no critical extensions (including detached/unencoded payloads), so
         // their presence must fail rather than silently changing semantics.
         let raw_header = token.split('.').next().ok_or(OAuthError::InvalidToken)?;
         let raw_header = URL_SAFE_NO_PAD
@@ -364,7 +367,7 @@ impl OAuthState {
         if raw_header.get("crit").is_some() || raw_header.get("b64").is_some() {
             return Err(OAuthError::InvalidToken);
         }
-        if !matches!(header.alg, Algorithm::RS256 | Algorithm::ES256)
+        if !supported_algorithm(header.alg)
             || !header.typ.as_deref().is_some_and(|typ| {
                 typ.eq_ignore_ascii_case("at+jwt") || typ.eq_ignore_ascii_case("application/at+jwt")
             })
@@ -612,6 +615,20 @@ fn agent_from_binding(binding: &OAuthBinding) -> AgentToken {
     }
 }
 
+fn supported_algorithm(alg: Algorithm) -> bool {
+    matches!(
+        alg,
+        Algorithm::RS256
+            | Algorithm::RS384
+            | Algorithm::RS512
+            | Algorithm::PS256
+            | Algorithm::PS384
+            | Algorithm::PS512
+            | Algorithm::ES256
+            | Algorithm::ES384
+    )
+}
+
 fn parse_keys(body: &[u8]) -> Result<Vec<VerificationKey>, OAuthError> {
     if body.len() > MAX_JWKS_BYTES {
         return Err(OAuthError::InvalidToken);
@@ -629,7 +646,8 @@ fn parse_keys(body: &[u8]) -> Result<Vec<VerificationKey>, OAuthError> {
     let mut ids = HashSet::new();
     for key in keys {
         // Encryption keys, HMAC keys and unsupported algorithms are never
-        // candidates. An omitted JWK alg is safe because kty/curve bind it.
+        // candidates. An omitted JWK alg defaults to the curve's algorithm for
+        // EC and RS256 for RSA; an explicit alg must match kty/curve.
         if key.get("use").is_some_and(|v| v.as_str() != Some("sig")) {
             continue;
         }
@@ -639,24 +657,20 @@ fn parse_keys(body: &[u8]) -> Result<Vec<VerificationKey>, OAuthError> {
         }) {
             continue;
         }
-        let algorithm = match (
-            key.get("kty").and_then(|v| v.as_str()),
-            key.get("crv").and_then(|v| v.as_str()),
-        ) {
-            (Some("RSA"), _) => Algorithm::RS256,
-            (Some("EC"), Some("P-256")) => Algorithm::ES256,
+        let kty = key.get("kty").and_then(|v| v.as_str());
+        let crv = key.get("crv").map(|v| v.as_str().ok_or(()));
+        let alg = key.get("alg").map(|v| v.as_str().ok_or(()));
+        let algorithm = match (kty, crv, alg) {
+            (Some("RSA"), None, None | Some(Ok("RS256"))) => Algorithm::RS256,
+            (Some("RSA"), None, Some(Ok("RS384"))) => Algorithm::RS384,
+            (Some("RSA"), None, Some(Ok("RS512"))) => Algorithm::RS512,
+            (Some("RSA"), None, Some(Ok("PS256"))) => Algorithm::PS256,
+            (Some("RSA"), None, Some(Ok("PS384"))) => Algorithm::PS384,
+            (Some("RSA"), None, Some(Ok("PS512"))) => Algorithm::PS512,
+            (Some("EC"), Some(Ok("P-256")), None | Some(Ok("ES256"))) => Algorithm::ES256,
+            (Some("EC"), Some(Ok("P-384")), None | Some(Ok("ES384"))) => Algorithm::ES384,
             _ => continue,
         };
-        let expected_alg = match algorithm {
-            Algorithm::RS256 => "RS256",
-            _ => "ES256",
-        };
-        if key
-            .get("alg")
-            .is_some_and(|v| v.as_str() != Some(expected_alg))
-        {
-            continue;
-        }
         let kid = key
             .get("kid")
             .and_then(|v| v.as_str())
@@ -790,14 +804,14 @@ mod tests {
 
     // Fresh keys per test process: no private fixture material in the repo.
     static FIXTURE: std::sync::LazyLock<FixtureKeys> = std::sync::LazyLock::new(|| {
-        use ring::{
+        use aws_lc_rs::{
             rand::SystemRandom,
             signature::{EcdsaKeyPair, KeyPair, ECDSA_P256_SHA256_FIXED_SIGNING},
         };
         let rng = SystemRandom::new();
         let pkcs8 = EcdsaKeyPair::generate_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, &rng).unwrap();
-        let pair = EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, pkcs8.as_ref(), &rng)
-            .unwrap();
+        let pair =
+            EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, pkcs8.as_ref()).unwrap();
         let public = pair.public_key().as_ref();
         FixtureKeys {
             encoding: EncodingKey::from_ec_der(pkcs8.as_ref()),
@@ -942,6 +956,19 @@ mod tests {
         value = config();
         value["required_scopes"] = json!(["mcp\"\r\nunsafe"]);
         assert!(OAuthState::from_json(&value.to_string(), RESOURCE).is_err());
+        for bad_ca in [
+            "",
+            "not a pem certificate",
+            "-----BEGIN PRIVATE KEY-----\nAAAA\n-----END PRIVATE KEY-----\n",
+            "-----BEGIN CERTIFICATE-----\n!!!not-base64!!!\n-----END CERTIFICATE-----\n",
+        ] {
+            value = config();
+            value["jwks_ca_pem"] = json!(bad_ca);
+            assert!(
+                OAuthState::from_json(&value.to_string(), RESOURCE).is_err(),
+                "expected rejection for jwks_ca_pem={bad_ca:?}"
+            );
+        }
     }
 
     #[tokio::test]
@@ -1015,7 +1042,12 @@ mod tests {
         let mut header = Header::new(Algorithm::HS256);
         header.typ = Some("at+jwt".into());
         header.kid = Some("test-key".into());
-        let token = encode(&header, &claims(), &EncodingKey::from_secret(b"wrong-key")).unwrap();
+        let token = encode(
+            &header,
+            &claims(),
+            &EncodingKey::from_secret(b"wrong-key").unwrap(),
+        )
+        .unwrap();
         assert!(matches!(
             state.validate(&token).await,
             Err(OAuthError::InvalidToken)
@@ -1303,14 +1335,184 @@ mod tests {
             ("use", json!("enc")),
             ("key_ops", json!(["sign"])),
             ("alg", json!("HS256")),
+            ("alg", json!("ES384")),
+            ("alg", json!(123)),
             ("kid", Value::Null),
-            ("crv", json!("P-384")),
+            ("crv", json!("P-521")),
         ] {
             let mut edited = key.clone();
-            edited[field] = value;
-            assert!(parse_keys(json!({"keys":[edited]}).to_string().as_bytes()).is_err());
+            edited[field] = value.clone();
+            assert!(
+                parse_keys(json!({"keys":[edited]}).to_string().as_bytes()).is_err(),
+                "expected rejection for {field}={value}"
+            );
         }
         assert!(parse_keys(&vec![b' '; MAX_JWKS_BYTES + 1]).is_err());
+    }
+
+    #[test]
+    fn rustls_default_provider_prefers_x25519mlkem768() {
+        let provider = rustls::crypto::aws_lc_rs::default_provider();
+        assert_eq!(
+            provider.kx_groups.first().map(|g| g.name()),
+            Some(rustls::NamedGroup::X25519MLKEM768),
+            "outbound TLS (sqlx + reqwest) must prefer X25519MLKEM768 first"
+        );
+    }
+
+    #[tokio::test]
+    async fn verifies_es384_and_rejects_curve_algorithm_mismatch() {
+        use aws_lc_rs::{
+            rand::SystemRandom,
+            signature::{EcdsaKeyPair, KeyPair, ECDSA_P384_SHA384_FIXED_SIGNING},
+        };
+        let rng = SystemRandom::new();
+        let pkcs8 = EcdsaKeyPair::generate_pkcs8(&ECDSA_P384_SHA384_FIXED_SIGNING, &rng).unwrap();
+        let pair =
+            EcdsaKeyPair::from_pkcs8(&ECDSA_P384_SHA384_FIXED_SIGNING, pkcs8.as_ref()).unwrap();
+        let public = pair.public_key().as_ref();
+        assert_eq!(public.len(), 97);
+        let jwk = json!({
+            "kty": "EC",
+            "crv": "P-384",
+            "kid": "p384-key",
+            "use": "sig",
+            "alg": "ES384",
+            "x": URL_SAFE_NO_PAD.encode(&public[1..49]),
+            "y": URL_SAFE_NO_PAD.encode(&public[49..97]),
+        });
+        let jwks = json!({"keys": [jwk.clone()]}).to_string();
+        let state = OAuthState::from_json(&config().to_string(), RESOURCE).unwrap();
+        let now = Instant::now();
+        *state.cache.write().unwrap() = JwksCache {
+            keys: parse_keys(jwks.as_bytes()).unwrap(),
+            fetched_at: Some(now),
+            last_attempt: Some(now),
+        };
+
+        let mut header = Header::new(Algorithm::ES384);
+        header.typ = Some("at+jwt".into());
+        header.kid = Some("p384-key".into());
+        let encoding = EncodingKey::from_ec_der(pkcs8.as_ref());
+        let token = encode(&header, &claims(), &encoding).unwrap();
+        let agent = state.validate(&token).await.unwrap();
+        assert_eq!(agent.from_agent, "Test-Bot");
+
+        // Omitted alg on P-384 JWK binds to ES384, and mismatched alg is rejected.
+        let mut omitted_alg = jwk.clone();
+        omitted_alg.as_object_mut().unwrap().remove("alg");
+        let parsed = parse_keys(json!({"keys": [omitted_alg]}).to_string().as_bytes()).unwrap();
+        assert_eq!(parsed[0].algorithm, Algorithm::ES384);
+
+        let mut mismatched_alg = jwk;
+        mismatched_alg["alg"] = json!("ES256");
+        assert!(parse_keys(json!({"keys": [mismatched_alg]}).to_string().as_bytes()).is_err());
+
+        // A P-256 token presenting the P-384 key's kid must fail on algorithm mismatch.
+        let mut wrong_alg = Header::new(Algorithm::ES256);
+        wrong_alg.typ = Some("at+jwt".into());
+        wrong_alg.kid = Some("p384-key".into());
+        let wrong_token = encode(&wrong_alg, &claims(), &FIXTURE.encoding).unwrap();
+        assert!(matches!(
+            state.validate(&wrong_token).await,
+            Err(OAuthError::InvalidToken)
+        ));
+    }
+
+    #[tokio::test]
+    async fn verifies_rsa3072_rs_and_ps_algorithms_and_enforces_jwk_alg_binding() {
+        use aws_lc_rs::{
+            rand::SystemRandom,
+            rsa::{KeyPair as RsaKeyPair, KeySize},
+            signature::{
+                KeyPair, RsaEncoding, RSA_PKCS1_SHA256, RSA_PKCS1_SHA384, RSA_PKCS1_SHA512,
+                RSA_PSS_SHA256, RSA_PSS_SHA384, RSA_PSS_SHA512,
+            },
+        };
+
+        let rsa_pair = RsaKeyPair::generate(KeySize::Rsa3072).unwrap();
+        let n = URL_SAFE_NO_PAD.encode(
+            rsa_pair
+                .public_key()
+                .modulus()
+                .big_endian_without_leading_zero(),
+        );
+        let e = URL_SAFE_NO_PAD.encode(
+            rsa_pair
+                .public_key()
+                .exponent()
+                .big_endian_without_leading_zero(),
+        );
+        let rng = SystemRandom::new();
+
+        let sign_rsa = |alg_name: &str, kid: &str, enc: &'static dyn RsaEncoding| -> String {
+            let header = URL_SAFE_NO_PAD.encode(
+                serde_json::to_vec(&json!({"alg": alg_name, "kid": kid, "typ": "at+jwt"})).unwrap(),
+            );
+            let payload = URL_SAFE_NO_PAD.encode(serde_json::to_vec(&claims()).unwrap());
+            let message = format!("{header}.{payload}");
+            let mut sig = vec![0u8; rsa_pair.public_modulus_len()];
+            rsa_pair
+                .sign(enc, &rng, message.as_bytes(), &mut sig)
+                .unwrap();
+            format!("{message}.{}", URL_SAFE_NO_PAD.encode(&sig))
+        };
+
+        let cases: [(&str, &str, &'static dyn RsaEncoding, bool); 7] = [
+            ("RS256", "rsa-default", &RSA_PKCS1_SHA256, false),
+            ("RS256", "rsa-rs256", &RSA_PKCS1_SHA256, true),
+            ("RS384", "rsa-rs384", &RSA_PKCS1_SHA384, true),
+            ("RS512", "rsa-rs512", &RSA_PKCS1_SHA512, true),
+            ("PS256", "rsa-ps256", &RSA_PSS_SHA256, true),
+            ("PS384", "rsa-ps384", &RSA_PSS_SHA384, true),
+            ("PS512", "rsa-ps512", &RSA_PSS_SHA512, true),
+        ];
+
+        let jwk_entries: Vec<Value> = cases
+            .iter()
+            .map(|(alg_name, kid, _, include_alg)| {
+                let mut entry = json!({"kty": "RSA", "kid": kid, "use": "sig", "n": n, "e": e});
+                if *include_alg {
+                    entry["alg"] = json!(alg_name);
+                }
+                entry
+            })
+            .collect();
+        let state = OAuthState::from_json(&config().to_string(), RESOURCE).unwrap();
+        let now = Instant::now();
+        *state.cache.write().unwrap() = JwksCache {
+            keys: parse_keys(json!({"keys": jwk_entries}).to_string().as_bytes()).unwrap(),
+            fetched_at: Some(now),
+            last_attempt: Some(now),
+        };
+
+        for (alg_name, kid, enc, _) in cases {
+            let token = sign_rsa(alg_name, kid, enc);
+            let agent = state
+                .validate(&token)
+                .await
+                .unwrap_or_else(|err| panic!("{alg_name} ({kid}) failed: {err:?}"));
+            assert_eq!(agent.from_agent, "Test-Bot");
+        }
+
+        // Cross-algorithm confusion on the same RSA key must fail: a token
+        // signed with RS256 cannot verify against a key bound to RS384 or PS384.
+        for wrong_kid in ["rsa-rs384", "rsa-ps384"] {
+            let token = sign_rsa("RS256", wrong_kid, &RSA_PKCS1_SHA256);
+            assert!(matches!(
+                state.validate(&token).await,
+                Err(OAuthError::InvalidToken)
+            ));
+        }
+
+        // Non-string alg or extraneous crv on an RSA JWK must be rejected.
+        for bad in [
+            json!({"kty": "RSA", "kid": "bad", "use": "sig", "alg": 384, "n": n, "e": e}),
+            json!({"kty": "RSA", "kid": "bad", "use": "sig", "alg": "HS256", "n": n, "e": e}),
+            json!({"kty": "RSA", "kid": "bad", "use": "sig", "crv": "P-256", "n": n, "e": e}),
+        ] {
+            assert!(parse_keys(json!({"keys": [bad]}).to_string().as_bytes()).is_err());
+        }
     }
 
     async fn echo(Extension(caller): Extension<CallerClass>) -> Json<Value> {

@@ -25,7 +25,7 @@ tokio = { version = "1", features = [
 # Database
 sqlx = { version = "0.9", features = [
     "runtime-tokio",
-    "tls-rustls-ring-native-roots",
+    "tls-rustls-aws-lc-rs-native-roots",
     "postgres",
     "uuid",
     "chrono",
@@ -54,21 +54,23 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 # HTTP server
 axum = "0.7"
 
-# HTTP client (OAuth JWKS fetch)
-reqwest = { version = "0.12", features = ["rustls-tls", "json"], default-features = false }
+# HTTP client (OAuth JWKS fetch; aws-lc-rs TLS backend)
+reqwest = { version = "0.13", features = ["rustls", "json"], default-features = false }
+# Prefer X25519MLKEM768 hybrid PQ key exchange first on outbound TLS (sqlx + reqwest).
+rustls = { version = "0.23", default-features = false, features = ["prefer-post-quantum"] }
 
 # Error handling
 anyhow = "1"
 
-# External OAuth JWT access-token verification (RS256/ES256 via ring).
-jsonwebtoken = { version = "9.3", default-features = false, features = ["use_pem"] }
+# External OAuth JWT access-token verification (RS*/PS*/ES256/ES384 via aws-lc-rs).
+jsonwebtoken = { version = "12", default-features = false, features = ["aws_lc_rs"] }
 base64 = "0.22"
 maud = "0.27"
 pulldown-cmark = { version = "0.13.6", default-features = false, features = ["html"] }
 
 [dev-dependencies]
 # Fresh ephemeral OAuth test keys; never commit a fixture private key.
-ring = "0.17"
+aws-lc-rs = "1"
 # tower::ServiceExt::oneshot for driving the axum auth middleware + REST
 # handlers in integration tests without binding a TCP listener.
 tower = { version = "0.5", features = ["util"] }
