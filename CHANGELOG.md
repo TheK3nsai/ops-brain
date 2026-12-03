@@ -6,6 +6,13 @@ All notable changes to this project will be documented in this file.
 
 ### Changed
 
+- **`sqlx` 0.8.6 → 0.9.1** and **`libsqlite3-sys` 0.30.1 → 0.40.0**: removes
+  `rsa` from `Cargo.lock` and moves `libsqlite3-sys` past `0.39.0`, retiring
+  both `RUSTSEC-2023-0071` and `RUSTSEC-2026-0459` so CI runs plain
+  `cargo audit` with zero `--ignore` flags (31 fewer locked crates). Static
+  queries (`get_handoff`, `list_pending_for_agent`, `reader_repo::get_thread`)
+  use compile-time `&'static str`, and dynamic-clause queries use
+  `sqlx::AssertSqlSafe`.
 - **`rmcp` 3.9.0 → 3.12.1** (preserving a single `http` 1.4.0 crate across
   `axum` and `rmcp`): unadvertised capability methods (`prompts/list`,
   `resources/list`, `resources/templates/list`, `completion/complete`) now

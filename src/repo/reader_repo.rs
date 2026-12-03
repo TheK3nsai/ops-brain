@@ -8,7 +8,7 @@ use chrono::{DateTime, Utc};
 use sqlx::PgPool;
 use uuid::Uuid;
 
-use super::handoff_repo::HANDOFF_COLS;
+use super::handoff_repo::handoff_cols;
 use crate::models::handoff::Handoff;
 
 /// A handoff without its body or context: one line in a list.
@@ -63,7 +63,7 @@ pub const THREAD_CAP: usize = 500;
 /// does not exist. A reply whose parent was deleted has a NULL `in_reply_to`
 /// (the foreign key sets it), so it is the root of its own thread.
 pub async fn get_thread(pool: &PgPool, id: Uuid) -> Result<Vec<Handoff>, sqlx::Error> {
-    sqlx::query_as::<_, Handoff>(&format!(
+    sqlx::query_as::<_, Handoff>(concat!(
         "WITH RECURSIVE up AS (
              SELECT id, in_reply_to, 0 AS depth FROM handoffs WHERE id = $1
              UNION ALL
@@ -79,7 +79,9 @@ pub async fn get_thread(pool: &PgPool, id: Uuid) -> Result<Vec<Handoff>, sqlx::E
                FROM handoffs h JOIN down ON h.in_reply_to = down.id
               WHERE down.depth < 1000
          )
-         SELECT {HANDOFF_COLS} FROM handoffs
+         SELECT ",
+        handoff_cols!(),
+        " FROM handoffs
           WHERE id IN (SELECT id FROM down)
           ORDER BY created_at ASC, id ASC
           LIMIT $2"

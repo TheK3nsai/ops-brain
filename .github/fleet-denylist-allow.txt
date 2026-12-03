@@ -6,7 +6,7 @@
 # quietly becoming permanent.
 
 # Frozen: sqlx validates the checksum of every applied migration
-# (sqlx-core 0.8.6 `migrator.rs`: VersionMismatch on any content change) and
+# (sqlx-core 0.9.1 `migrator.rs`: VersionMismatch on any content change) and
 # ops-brain runs `sqlx::migrate!` at startup, so editing this file stops the
 # deployed instance from booting until `_sqlx_migrations` is updated in
 # lockstep. That is a coordinated production DB mutation, not a code change.
