@@ -4,8 +4,27 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+### Added
+
+- External OAuth access-token verification (`src/oauth.rs`) now accepts `ES384`
+  (P-384), `RS384`, `RS512`, `PS256`, `PS384`, and `PS512` alongside `RS256`
+  and `ES256`, keeping per-JWK `kty`/`crv`/`alg` binding strict and continuing
+  to reject HMAC, `none`, and unknown curves.
+
 ### Changed
 
+- **Unified TLS and JWT cryptography on `aws-lc-rs` with post-quantum hybrid
+  key exchange**: switched `sqlx` (`tls-rustls-aws-lc-rs-native-roots`),
+  `reqwest` (`0.12` → `0.13`, `rustls` backend), and `jsonwebtoken` (`9.3` →
+  `12.0`, `aws_lc_rs` backend) off `ring`, removing `ring` from the compiled
+  dependency graph (only inactive weak-optional lockfile entries remain via
+  `rustls-webpki`/`quinn-proto`), and enabled `rustls/prefer-post-quantum` so
+  outbound OAuth JWKS and TLS PostgreSQL links prefer `X25519MLKEM768` first
+  with classical fallback. `reqwest 0.13` also moves JWKS TLS root verification
+  from bundled `webpki-roots` to OS platform roots (`rustls-platform-verifier`),
+  matching `sqlx` and relying on `ca-certificates` at runtime; `jwks_ca_pem` is
+  now parsed eagerly via `from_pem_bundle` so empty or non-certificate values
+  fail startup.
 - **`sqlx` 0.8.6 → 0.9.1** and **`libsqlite3-sys` 0.30.1 → 0.40.0**: removes
   `rsa` from `Cargo.lock` and moves `libsqlite3-sys` past `0.39.0`, retiring
   both `RUSTSEC-2023-0071` and `RUSTSEC-2026-0459` so CI runs plain

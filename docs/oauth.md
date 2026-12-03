@@ -13,7 +13,12 @@ the client's supported registration method (CIMD, DCR or a predefined client).
 Configure the exact redirect URL shown by the connecting application. The
 IdP must issue RFC 9068 JWT access tokens with:
 
-- `typ` of `at+jwt` or `application/at+jwt`, a `kid`, and RS256 or ES256 signatures.
+- `typ` of `at+jwt` or `application/at+jwt`, a `kid`, and an asymmetric
+  RSA (`RS256`, `RS384`, `RS512`, `PS256`, `PS384`, `PS512`) or ECDSA
+  (`ES256`, `ES384`) signature. For new provider setups, prefer `ES384` or
+  RSA-3072+ (`RS384`, `PS384`, `RS256`) over `ES256` (P-256). RSA JWKs signing
+  with algorithms other than `RS256` must declare `"alg"` in the JWKS (an
+  omitted `"alg"` defaults to `RS256` for RSA and the curve's algorithm for EC).
 - The exact configured `iss` and resource `aud`, plus `sub`, `exp`, `iat`,
   `jti` and `client_id`. An optional `nbf` must be numeric.
 - Any configured required scopes in the space-delimited `scope` claim.
@@ -77,7 +82,9 @@ then supplies the same bound identity and visibility used by static agent
 tokens. OAuth never grants unbound operator access.
 
 Only the configured HTTPS JWKS endpoint supplies keys. Token-supplied key URLs
-are ignored; redirects are disabled. Key fetching has time, size and key-count
+are ignored; redirects are disabled. Outbound HTTPS uses `rustls` with
+`aws-lc-rs`, preferring `X25519MLKEM768` post-quantum hybrid key exchange with
+classical fallback. Key fetching has time, size and key-count
 bounds, a five-minute cache, and a thirty-second refresh cooldown. Unknown
 keys trigger a bounded refresh; stale keys and provider failures fail closed.
 
