@@ -4,6 +4,13 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+### Security
+
+- **`serde_json` 1.0.157 fixes RUSTSEC-2026-0649, 0650 and 0659** (published
+  2026-12-06): a stack overflow when parsing a `Value` from untrusted input,
+  `RawValue` from a map skipping validation, and a non-UTF-8 error message.
+  Lockfile-only; no server code or migration changes.
+
 ### Fixed
 
 - `ops-brain --help` no longer prints live values of secret environment
