@@ -672,7 +672,7 @@ are in 6.1.0 below.
   `has_more`; every response also reports the effective `limit` and whether
   the caller's value was clamped to the supported 1–200 range. Multi-table
   searches additionally report `has_more_by_table`.
-- **PR #84's production verification is closed (2026-09-03).** CC-HSR's real-caller
+- **PR #84's production verification is closed (2026-09-03).** A site agent's real-caller
   re-probe passed all four byte-boundary rows, including the 200 control and
   the expected structured JSON errors (`01a03468-ce3e-7933-8b59-d82abf748e48`).
 
@@ -765,7 +765,7 @@ are in 6.1.0 below.
   Rejections previously rendered as bare `text/plain` while success rendered as
   JSON, so a producer parsing every response as JSON dropped the explanation on
   the floor: a 400 that already named the field *and* the limit
-  (`title too large (204 bytes, max 200)`) reached HSR looking like a bodyless
+  (`title too large (204 bytes, max 200)`) reached the caller looking like a bodyless
   400, and a nightly backup sweep stayed dark for 5 days behind it. Separately,
   `bearer_auth` returned a bare `StatusCode` — those 401/403s were genuinely
   bodyless — and now names why: missing vs unrecognized credential, and which
@@ -852,7 +852,7 @@ are in 6.1.0 below.
   through its live tool, and Codex displayed the returned marker. Both adapter
   injections produced `host_accepted` receipts.
 - **Production cross-host smoke passed.** After more than three minutes idle
-  through Cloudflare/cloudflared, Codex-Stealth delivered into CC-Cloud's real
+  through Cloudflare/cloudflared, a workstation Codex agent delivered into a cloud host's real
   Claude session and the correlated return marker rendered in the originating
   Codex thread with the untrusted boundary and server-bound provenance intact.
   The run exposed and fixed a stale pre-TUI App Server WebSocket: Codex now
@@ -1000,7 +1000,7 @@ Hardening release from a four-lens full-codebase audit (security / correctness /
 
 - `check_in` and generated briefings now treat accepted handoffs as open work, not hidden work. Responses split open action handoffs into pending and accepted counts.
 - `mark_merged` now requires a completed handoff with a recorded `commit_hash`; pending/accepted handoffs and completed handoffs without a work ref are rejected.
-- Agent naming guidance now follows the CC-style fleet convention for every agent family: `CC-Stealth`, `Codex-Stealth`, `Gemini-Stealth`, `Codex-HSR`, etc. Existing lowercase/free-form slugs remain valid for compatibility.
+- Agent naming guidance now follows the CC-style fleet convention for every agent family: `CC-Laptop`, `Codex-Laptop`, `Gemini-Laptop`, `Codex-Server`, etc. Existing lowercase/free-form slugs remain valid for compatibility.
 - Documented the fleet-stewardship model: agent families can optimize their own ergonomics, while ops-brain server features remain generic team-bus primitives.
 - Search response metadata for withheld cross-client content is consistently emitted as `cross_client_withheld`; browse-mode handoff compaction now uses the same snippet shaping as search-mode handoffs.
 - The binary now imports the library crate instead of redeclaring every module, so unit tests no longer run twice under `cargo test`.
@@ -1039,11 +1039,11 @@ Two partial indexes: `(in_reply_to, to_agent, created_at DESC) WHERE in_reply_to
 
 #### What was rejected
 
-A larger 5-deliverable brief from CC-HSR (`019e1dd7`) proposed:
+A larger 5-deliverable brief from a site agent (`019e1dd7`) proposed:
 
-- `linked_todo` field with `#NNNNN` regex validation — rejected; HSR `docs/todo.md` row numbers are fleet-specific convention, not team-bus shape. Body-text search already finds them.
+- `linked_todo` field with `#NNNNN` regex validation — rejected; site-local `docs/todo.md` row numbers are fleet-specific convention, not team-bus shape. Body-text search already finds them.
 - Server-side `add_knowledge` banned-category enforcement — rejected; agent-side discipline via local memory files already worked (2026-04-22 sweep stuck). Adds server intelligence the v3.0 de-bloat explicitly removed.
-- `POST /v1/land-event` webhook with strict per-fleet integrator allowlist — rejected; HSR-specific scaffolding doesn't belong in the team bus. `mark_merged` covers the legitimate primitive without the auth model.
+- `POST /v1/land-event` webhook with strict per-fleet integrator allowlist — rejected; site-specific scaffolding doesn't belong in the team bus. `mark_merged` covers the legitimate primitive without the auth model.
 
 Convergence captured in handoffs `019e1ddf` (counter) and `019e1de1` (Option-A accept).
 
@@ -1099,7 +1099,7 @@ Cleaned from `.env.example`, `docker-compose.yml`, `docker-compose.prod.yml`, an
 
 ### Changed (v2.0 — agent-agnostic)
 
-ops-brain is no longer specific to a fixed fleet of four "Claude Code" instances. Any MCP-capable client (Codex CLI, Gemini CLI, Cline, OpenCode, future agents on other infrastructures) can use it as a team bus by sending its own free-form `agent_name`. Existing CC instances continue to work — their identifiers (`CC-Stealth`, `CC-Cloud`, `CC-HSR`, `CC-CPA`) are valid free-form agent names and existing rows are preserved unchanged.
+ops-brain is no longer specific to a fixed fleet of four "Claude Code" instances. Any MCP-capable client (Codex CLI, Gemini CLI, Cline, OpenCode, future agents on other infrastructures) can use it as a team bus by sending its own free-form `agent_name`. Existing CC instances continue to work — their identifiers (`CC-Laptop`, `CC-Cloud`, `CC-Server`, `CC-Office`) are valid free-form agent names and existing rows are preserved unchanged.
 
 #### Renames (with serde aliases for soft cutover on input)
 
@@ -1107,7 +1107,7 @@ Param renames are **deserialize-compatible**: every renamed tool param accepts b
 
 - **Handoff sender/recipient**: `from_machine` → `from_agent`, `to_machine` → `to_agent` (table columns + tool params on `create_handoff`, `list_handoffs`).
 - **Knowledge author**: `author_cc` → `author` (table column + `add_knowledge` tool param). Field stays nullable for legacy rows; required on new entries; immutable via tool surface.
-- **`check_in` params**: `my_name` → `agent_name`; new optional `client_slug` parameter scopes incidents (replacing the v1.x hardcoded `CC-HSR → hsr` / `CC-CPA → cpa` mapping).
+- **`check_in` params**: `my_name` → `agent_name`; new optional `client_slug` parameter scopes incidents (replacing the v1.x hardcoded agent-to-client mapping).
 - **`get_situational_awareness` param**: `machine` → `agent_name`.
 - **Compact JSON result keys**: `from_machine`/`to_machine`/`author_cc` → `from_agent`/`to_agent`/`author` everywhere they're surfaced in tool responses.
 - **Migrations**: `20260508000001_rename_handoff_machine_to_agent.sql`, `20260508000002_rename_knowledge_author_cc_to_author.sql` — pure column/index renames; existing data preserved as-is.
@@ -1115,14 +1115,14 @@ Param renames are **deserialize-compatible**: every renamed tool param accepts b
 #### Removed
 
 - **`CC_TEAM` const + helpers** (`src/tools/cc_team.rs`) — gone. The static four-CC allowlist, the `normalize_machine_name` hostname↔CC-name converter, the `is_valid_cc_name` strict check, the `cc_allowlist`, and the `client_slug_for` mapping are all retired. The file itself is deleted; the lone surviving handler (`handle_check_in`) moved to `src/tools/check_in.rs`.
-- **Hostname normalization at write time** — agents identify themselves with whatever string they want; ops-brain stores it exactly as written. Existing normalized rows from the v1.9 cleanup remain valid (`CC-Stealth`, `CC-Cloud`, etc. are now just particular free-form values).
+- **Hostname normalization at write time** — agents identify themselves with whatever string they want; ops-brain stores it exactly as written. Existing normalized rows from the v1.9 cleanup remain valid (`CC-Laptop`, `CC-Cloud`, etc. are now just particular free-form values).
 - **Hardcoded agent → client_slug mapping** — replaced by the optional `client_slug` parameter on `check_in`. Agents declare their incident scope per call instead of inheriting it from a Rust const.
 
 #### Added
 
 - **`validate_agent_name`** in `src/validation.rs` — single, thin validator for agent identifiers. Free-form slug, 1–80 chars, `[a-zA-Z0-9._-]`. Replaces the four CC-allowlist helpers.
 - **`incident_repo::list_open_incidents_in_scope`** — renamed from `list_open_incidents_for_cc`. Same `client_id IS NULL` semantics; generalised name and doc-comment.
-- **Recommended agent-naming convention (documented, not enforced)**: `<kind>-<host>` for new agents — `codex-hsr`, `gemini-stealth`, `gemini-cloud`. Existing CCs stay `CC-Stealth` etc.
+- **Recommended agent-naming convention (documented, not enforced)**: `<kind>-<host>` for new agents — `codex-server`, `gemini-laptop`, `gemini-cloud`. Existing CCs stay `CC-Laptop` etc.
 
 #### Trust model — unchanged
 
@@ -1130,7 +1130,7 @@ ops-brain still trusts the transport (Caddy + Cloudflare for HTTP, stdio for loc
 
 ### Fixed
 
-- **Handoff routing was silently dropping messages when sender and recipient used different name forms.** A CC writing `to_machine: "CC-Stealth"` (CC name) was invisible to a recipient running `check_in(my_name: "CC-Stealth")` because `check_in` queried by hostname (`stealth`) — and vice versa. The bug surfaced when CC-CPA sent a reply handoff with `to_machine: "CC-Stealth"` / `from_machine: "CC-CPA"` and the recipient's `check_in` returned 0. Fix: all handoff handlers now normalize machine-name inputs (CC name OR hostname OR mixed-case alias) to a single canonical CC-name form before write/query. Migration `20260426000002_normalize_handoff_machine_names.sql` backfills existing rows; idempotent, covering the hostname aliases known to the deploying fleet at upgrade time.
+- **Handoff routing was silently dropping messages when sender and recipient used different name forms.** A CC writing `to_machine: "CC-Laptop"` (CC name) was invisible to a recipient running `check_in(my_name: "CC-Laptop")` because `check_in` queried by bare hostname (`laptop`) — and vice versa. The bug surfaced when a peer sent a reply handoff with `to_machine: "CC-Laptop"` / `from_machine: "CC-Office"` and the recipient's `check_in` returned 0. Fix: all handoff handlers now normalize machine-name inputs (CC name OR hostname OR mixed-case alias) to a single canonical CC-name form before write/query. Migration `20260426000002_normalize_handoff_machine_names.sql` backfills existing rows; idempotent, covering the hostname aliases known to the deploying fleet at upgrade time.
 
 ### Changed
 
@@ -1161,7 +1161,7 @@ ops-brain still trusts the transport (Caddy + Cloudflare for HTTP, stdio for loc
 
 - **MCP surface drift-and-bloat sweep.** The surfaces every cold-booting CC reads on connect — the server `instructions` block, the 64 `#[tool(description=...)]` strings in `src/tools/mod.rs`, the param `/// ` doc-comments that schemars serializes into JSON Schema, and the runtime error messages — had accumulated repetition, editorial prefixes, implementation jargon, CLAUDE.md-pointing hand-holding, and defensive v1.4-ritual warnings that the v1.5 architecture already makes impossible. Trimmed with the goal that a fresh CC sees only what actually helps them pick the right tool.
   - **Server `instructions`** — dropped the "small group of Claude Code instances running a real MSP" framing (CC team membership belongs in each CC's own CLAUDE.md), the "your CLAUDE.md is your scope / your filesystem is your state / your git history is your memory" parenthetical (same idea restated three ways), and the "if a question can be answered without ops-brain, it should be" closer (already said by "reach for ops-brain only when you need the rest of the team"). Block shrinks from ~420 to ~320 chars. Same substance: team bus identity, local-is-source-of-truth, when to reach, default-deny cross-client.
-  - **`check_in` description** — biggest single cut. The v1.5 walkback had the description preaching "It is NOT a startup ritual and NOT required for any other tool — local is the source of truth, ops-brain is the team bus." at every cold boot. Redundant with the now-tighter server instructions, and the preaching tone itself was a drift artifact (nothing else in the tool surface calls anything first, so there's nothing to push back against anymore). Also dropped the "one of CC-Cloud, CC-Stealth, CC-HSR, CC-CPA — your CLAUDE.md tells you yours" enumeration in favor of plain "your CC name" — the team roster doesn't belong leaking into every tool listing.
+  - **`check_in` description** — biggest single cut. The v1.5 walkback had the description preaching "It is NOT a startup ritual and NOT required for any other tool — local is the source of truth, ops-brain is the team bus." at every cold boot. Redundant with the now-tighter server instructions, and the preaching tone itself was a drift artifact (nothing else in the tool surface calls anything first, so there's nothing to push back against anymore). Also dropped the hardcoded four-agent enumeration in favor of plain "your CC name" — the team roster doesn't belong leaking into every tool listing.
   - **`get_situational_awareness` description** — dropped the `KEY TOOL:` editorial prefix (CCs pick based on what a tool does, not on self-promotion) and the `~94K→~10K` token-accounting leak (the phrase "reduce response size" is sufficient signal to use `compact`; the exact savings belong in REFERENCE.md, not in the tool description that ships on every list).
   - **`upsert_server` description** — dropped `(COALESCE — omitted fields are preserved)` in favor of plain "omitted fields are preserved" (SQL jargon leak), and the `"On create, NOT NULL fields default to empty/false/active"` clause (schema-internals leak; discoverable from a failed create + error message).
   - **`add_knowledge` description** — dropped `"(read it from your CLAUDE.md)"` from the `author_cc` guidance. The allowlist error already tells the caller the valid names if they get it wrong; the parenthetical was hand-holding that also contradicts the v1.5 principle that local CLAUDE.md is the source of truth (so pointing at it in every MCP description is noise).
@@ -1197,7 +1197,7 @@ ops-brain still trusts the transport (Caddy + Cloudflare for HTTP, stdio for loc
 ### Added
 
 - **Knowledge provenance: `author_cc`, `source_incident_id`, `_staleness_warning`** (migration `20260408000001`) — v1.5 established that local is the source of truth for everything *except* shared cross-CC knowledge; this release closes the provenance gap in that one shared artifact. Every new knowledge entry is stamped with its author CC at create time, optionally linked to the incident that produced it, and surfaces a read-time staleness flag when it goes >90 days without a verify.
-  - **`author_cc` is required on `add_knowledge`** — validated against the `CC_TEAM` allowlist (`CC-Cloud`, `CC-Stealth`, `CC-HSR`, `CC-CPA`). Missing or unknown names fail loudly with the full allowlist in the error. Pre-v1.6 rows stay NULL — no forced backfill, no fabricated authorship. **Breaking change**: existing MCP callers that omit `author_cc` will see a clean error and need to pass their CC name (read from per-machine CLAUDE.md) on the first call after deploy. This is intentional: soft-defaulting to NULL would perpetuate the stealth bug we're closing.
+  - **`author_cc` is required on `add_knowledge`** — validated against the `CC_TEAM` allowlist (`CC-Cloud`, `CC-Laptop`, `CC-Server`, `CC-Office`). Missing or unknown names fail loudly with the full allowlist in the error. Pre-v1.6 rows stay NULL — no forced backfill, no fabricated authorship. **Breaking change**: existing MCP callers that omit `author_cc` will see a clean error and need to pass their CC name (read from per-machine CLAUDE.md) on the first call after deploy. This is intentional: soft-defaulting to NULL would perpetuate the quiet bug we're closing.
   - **`author_cc` is immutable via the tool surface** — `UpdateKnowledgeParams` has no `author_cc` field, so the compiler itself guarantees the invariant. Provenance that can be rewritten isn't provenance. Emergency correction still possible via direct SQL.
   - **`source_incident_id` is optional and post-hoc updatable** — can be set at create time or added later via `update_knowledge`. FK with `ON DELETE SET NULL` on `incidents(id)` so cleaning up incidents doesn't cascade-delete the lessons learned from them. Handlers verify the incident exists before INSERT/UPDATE so failures are clean errors rather than raw FK violations.
   - **`_staleness_warning` is computed at read time** — `true` if `last_verified_at.unwrap_or(created_at)` is older than 90 days. No schema column, no background job, no drift. Surfaced in `search_knowledge` (single-table, multi-table, and browse modes), `list_knowledge`, and on every knowledge result returned through compact or non-compact paths. Threshold constant is `KNOWLEDGE_STALE_DAYS = 90` in `src/tools/knowledge.rs`.
@@ -1234,7 +1234,7 @@ This release walks back the v1.4 cc-team-identity work (`set_my_identity`, `cc_i
 
 ### Added
 
-- **`warnings` field on `create_runbook` / `update_runbook` responses** (PR #34) — when the runbook body exceeds 2 KiB and `source_url` is null/blank, the response includes a `warnings` array with an advisory pointing the caller at the canonicalization rule (runbook bodies of that size should live in a git-tracked file, with `source_url` set to the canonical path; the ops-brain entry should be a summary + pointer). Threshold is `RUNBOOK_INLINE_BODY_WARN_BYTES = 2048`. Whitespace-only `source_url` is treated as missing. Wired into both `create_runbook` and `update_runbook` (the latter evaluates the *merged* state of the persisted runbook, since the caller may have updated only one of `content` / `source_url`). Advisory only — the runbook is still created/updated as requested. Response shape is additive, backwards-compatible. Originated from CC-HSR's hygiene handoff after the first HSR offboarding runbook landed as a 340-line inlined body with no source_url.
+- **`warnings` field on `create_runbook` / `update_runbook` responses** (PR #34) — when the runbook body exceeds 2 KiB and `source_url` is null/blank, the response includes a `warnings` array with an advisory pointing the caller at the canonicalization rule (runbook bodies of that size should live in a git-tracked file, with `source_url` set to the canonical path; the ops-brain entry should be a summary + pointer). Threshold is `RUNBOOK_INLINE_BODY_WARN_BYTES = 2048`. Whitespace-only `source_url` is treated as missing. Wired into both `create_runbook` and `update_runbook` (the latter evaluates the *merged* state of the persisted runbook, since the caller may have updated only one of `content` / `source_url`). Advisory only — the runbook is still created/updated as requested. Response shape is additive, backwards-compatible. Originated from a peer agent's hygiene handoff after an offboarding runbook landed as a 340-line inlined body with no source_url.
 - **Handoff `category` column — `action` vs `notify` split** (migration `20260406000002`) — `action` (default) is the existing persistent semantics; `notify` is for ephemeral FYIs (introductions, watchdog drops, "I just shipped X" announcements). `list_handoffs` defaults to action-only; pass `include_notify=true` or `category="notify"` to see them. Notify-class older than 7 days is filtered out at read time (rows preserved for audit/search). `check_in` surfaces action handoffs in `open_handoffs_to_you` and a compact `recent_notifications` block. Composite index `idx_handoffs_category_status` for the hot path.
 - **`docker-compose.yml` (dev / new-user file) hardened against the prod-clobber footgun** (PR #33) — top-level `name: ops-brain-dev` namespaces the project so the default network becomes `ops-brain-dev_default` and the volume becomes `ops-brain-dev_pgdata`. `container_name` for the two services renamed to `ops-brain-dev` / `ops-brain-dev-db`. Header comment expanded with USE WHEN / DO NOT USE WHEN sections and an explicit pointer to `docker-compose.prod.yml`. Result: a stray `docker compose up` from the dev file on the prod host now spins up isolated `-dev` containers instead of recreating the production `ops-brain` container against an empty bundled postgres. Public surface unchanged. `docker-compose.prod.yml` is untouched.
 

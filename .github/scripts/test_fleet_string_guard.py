@@ -286,7 +286,7 @@ HOOKS = GUARD.parents[2] / ".githooks"
 
 
 def hook_case(name: str, message: str, *, expect_block: bool, staged: str = "clean\n",
-              verbose: bool = False, bypass: bool = False,
+              verbose: bool = False, bypass: bool = False, allowlist: str | None = None,
               git_opts: list[str] | None = None, commit_args: list[str] | None = None) -> None:
     import shutil
     with tempfile.TemporaryDirectory() as td:
@@ -299,6 +299,12 @@ def hook_case(name: str, message: str, *, expect_block: bool, staged: str = "cle
         dl.write_text("\n".join(emit_hash(v) for v in FAKE) + "\n")
         env = dict(os.environ, FLEET_GUARD_DENYLIST=str(dl),
                    FLEET_GUARD_EXPECTED_CLASSES=str(len(FAKE)))
+        env.pop("FLEET_GUARD_ALLOWLIST", None)
+        env.pop("FLEET_GUARD_ROOT", None)
+        if allowlist is not None:
+            al = tmp / "allowlist"
+            al.write_text(allowlist)
+            env["FLEET_GUARD_ALLOWLIST"] = str(al)
         env.pop("ALLOW_FLEET_STRINGS", None)
         # A suite run from inside a git hook must not commit to the outer repo.
         for var in ("GIT_DIR", "GIT_INDEX_FILE", "GIT_WORK_TREE"):
@@ -325,8 +331,13 @@ def hook_case(name: str, message: str, *, expect_block: bool, staged: str = "cle
 hook_case("commit-msg hook blocks a guarded value in the message",
           f"fix: route {FAKE[1].lower()} traffic\n", expect_block=True)
 hook_case("commit-msg hook allows a clean message", "docs: tidy\n", expect_block=False)
+hook_case("pre-commit hook blocks a guarded value in a staged file",
+          "chore: clean msg\n", staged=f"{FAKE[0]}\n", expect_block=True)
+hook_case("pre-commit hook honors the explicit bypass",
+          "chore: clean msg\n", staged=f"{FAKE[0]}\n", bypass=True, expect_block=False)
 hook_case("commit-msg hook ignores the -v diff below the scissors line",
-          "chore: bump\n", staged=f"{FAKE[0]}\n", verbose=True, expect_block=False)
+          "chore: bump\n", staged=f"{FAKE[0]}\n", allowlist="a.txt\n",
+          verbose=True, expect_block=False)
 # git keeps `#` lines under -m/-F (whitespace cleanup), --cleanup=verbatim and a
 # custom commentChar; the hook runs before cleanup, so it must scan them.
 hook_case("commit-msg hook scans a # line that -m/-F keeps",

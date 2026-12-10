@@ -7,7 +7,7 @@ update themselves stay: the release workflow publishes the image and the
 Official MCP Registry entry, and the GitHub MCP Registry and Glama draw from
 those. Nothing else is followed up, refreshed or bumped by hand. A pending
 review lands or lapses on its own, and no new listing is submitted. On
-2026-11-12 Eduardo excepted one round of v8.0.0 fixes: the Grok Build,
+2026-11-12 the operator excepted one round of v8.0.0 fixes: the Grok Build,
 Docker and HOL Guard entries below, and this page.
 v8.1.0 (2026-11-15) added the bus reader and no MCP tools; Official/GitHub
 registries auto-published 8.1.0. Docker #5871 and Grok Build #1520 were

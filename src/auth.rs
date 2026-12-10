@@ -341,13 +341,40 @@ pub fn slug_matches(binding: &str, slug: &str) -> bool {
 /// - `bound = Some(id)` and the claim differs → rejected: a per-agent token may
 ///   only write as the slug it was minted for.
 pub fn check_bound_identity(bound: Option<&str>, claimed: &str) -> Result<(), String> {
+    check_bound_identity_with_hint(bound, claimed, false)
+}
+
+/// Like [`check_bound_identity`], but lets callers where omitting the identity
+/// field is legal (such as `accept_handoff` on a fixed token) include the
+/// `(or omit it)` hint without misleading callers where the field is required
+/// or where a family token (`<base>-*`) requires a concrete member slug.
+pub fn check_bound_identity_with_hint(
+    bound: Option<&str>,
+    claimed: &str,
+    allow_omit: bool,
+) -> Result<(), String> {
     match bound {
         None => Ok(()),
         Some(id) if slug_matches(id, claimed) => Ok(()),
-        Some(id) => Err(format!(
-            "identity '{claimed}' does not match your token-bound agent '{id}'. A per-agent \
-             token may only write as itself — set the field to '{id}' (or omit it)."
-        )),
+        Some(id) => {
+            if let Some(base) = id.strip_suffix("-*") {
+                Err(format!(
+                    "identity '{claimed}' does not match your token-bound family '{id}'. A \
+                     family token may only write as '{base}' or '{base}-<Name>'."
+                ))
+            } else if allow_omit {
+                Err(format!(
+                    "identity '{claimed}' does not match your token-bound agent '{id}'. A \
+                     per-agent token may only write as itself — set the field to '{id}' (or omit \
+                     it)."
+                ))
+            } else {
+                Err(format!(
+                    "identity '{claimed}' does not match your token-bound agent '{id}'. A \
+                     per-agent token may only write as itself — set the field to '{id}'."
+                ))
+            }
+        }
     }
 }
 
@@ -893,6 +920,25 @@ mod tests {
         let err = check_bound_identity(Some("Claude-Laptop"), "Claude-Cloud").unwrap_err();
         assert!(err.contains("Claude-Laptop"));
         assert!(err.contains("Claude-Cloud"));
+        assert!(
+            !err.contains("or omit it"),
+            "required-field callers must not suggest omitting: {err}"
+        );
+
+        let err_opt = check_bound_identity_with_hint(Some("Claude-Laptop"), "Claude-Cloud", true)
+            .unwrap_err();
+        assert!(err_opt.contains("or omit it"), "got: {err_opt}");
+
+        let err_fam =
+            check_bound_identity_with_hint(Some("Grok-Bot-*"), "Claude-Laptop", true).unwrap_err();
+        assert!(
+            err_fam.contains("'Grok-Bot' or 'Grok-Bot-<Name>'"),
+            "got: {err_fam}"
+        );
+        assert!(
+            !err_fam.contains("or omit it"),
+            "family tokens must not suggest omitting: {err_fam}"
+        );
     }
 
     // CallerClass::bound_agent

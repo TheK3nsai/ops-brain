@@ -20,16 +20,12 @@ run:
 watch:
     watchexec -r -e rs,sql -- cargo run
 
-# Run database migrations
-migrate:
-    cargo run -- --transport stdio 2>&1 | head -5
-
-# Start local PostgreSQL for development
+# Start local PostgreSQL for development and provision ops_brain_test
 db-up:
-    docker compose up -d postgres
-    @echo "Waiting for PostgreSQL..."
-    @sleep 2
-    @echo "PostgreSQL ready at localhost:5432"
+    docker compose up -d --wait postgres
+    docker compose exec -T postgres psql -U ops_brain -d postgres -tc "SELECT 1 FROM pg_database WHERE datname = 'ops_brain_test'" | grep -q 1 || docker compose exec -T postgres createdb -U ops_brain ops_brain_test
+    docker compose exec -T postgres psql -U ops_brain -d ops_brain_test -c "CREATE EXTENSION IF NOT EXISTS vector;"
+    @echo "PostgreSQL ready at localhost:5432 (ops_brain + ops_brain_test)"
 
 # Stop local PostgreSQL
 db-down:
@@ -43,24 +39,36 @@ db-shell:
 test:
     cargo test --lib
 
-# Run all tests including integration (requires PostgreSQL)
+# Run all tests including integration (requires PostgreSQL ops_brain_test)
 test-all:
-    cargo test
+    OPS_BRAIN_TEST_DATABASE_URL="${OPS_BRAIN_TEST_DATABASE_URL:-postgres://ops_brain:ops_brain@localhost:5432/ops_brain_test}" cargo test
 
 # Run clippy
 lint:
     cargo clippy --all-targets -- -D warnings
 
-# Format code
+# Format code (mutating)
 fmt:
-    cargo fmt
+    cargo fmt --all
+
+# Check formatting (read-only)
+fmt-check:
+    cargo fmt --all -- --check
+
+# Run public-repo string guards and script/client tests (no DB required)
+guard:
+    python3 .github/scripts/fleet_string_guard.py
+    python3 .github/scripts/test_fleet_string_guard.py
+    python3 .github/scripts/test_public_text_guard.py
+    python3 scripts/test-client-tools.py
+    scripts/test-operator-notify.sh
 
 # Clean build artifacts
 clean:
     cargo clean
 
-# Full check: format, lint, test
-check: fmt lint test
+# Full read-only check: format check, clippy, unit tests, and guard/script suites
+check: fmt-check lint test guard
 
 # Count lines of code
 loc:

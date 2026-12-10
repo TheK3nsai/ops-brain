@@ -222,9 +222,10 @@ impl OpsBrain {
 
     #[tool(
         name = "delete_handoff",
-        description = "Permanently delete a handoff by ID (hard delete). The delete is \
-                       audited: audit_log keeps a tombstone with the handoff id, \
-                       who deleted it, and its sender, recipient, title and status",
+        description = "Permanently delete a handoff by ID (hard delete). Existing replies \
+                       survive with in_reply_to cleared. The delete is audited: audit_log keeps \
+                       a tombstone with the handoff id, who deleted it, and its sender, \
+                       recipient, title and status.",
         annotations(
             read_only_hint = false,
             destructive_hint = true,

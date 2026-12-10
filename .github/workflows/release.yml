@@ -21,7 +21,7 @@ env:
 jobs:
   # Per-arch image builds — native runners avoid the ~5x slowdown of QEMU emulation.
   # Each build pushes a manifest by digest only (no tag); the merge job stitches them
-  # into a multi-arch manifest tagged vX.Y.Z + latest.
+  # into a multi-arch manifest tagged vX.Y.Z (and latest on non-prerelease tag pushes).
   build:
     name: Build (${{ matrix.platform }})
     runs-on: ${{ matrix.runner }}
@@ -41,9 +41,11 @@ jobs:
     steps:
       - name: Resolve tag
         id: tag
+        env:
+          INPUT_TAG: ${{ inputs.tag || github.ref_name }}
         run: |
-          TAG="${{ inputs.tag || github.ref_name }}"
-          if [[ ! "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+ ]]; then
+          TAG="$INPUT_TAG"
+          if [[ ! "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
             echo "Refusing to build non-semver tag: $TAG" >&2
             exit 1
           fi
@@ -89,7 +91,8 @@ jobs:
           if-no-files-found: error
           retention-days: 1
 
-  # Stitch the per-arch digests into a multi-arch manifest, tagged vX.Y.Z + latest.
+  # Stitch the per-arch digests into a multi-arch manifest, tagged vX.Y.Z
+  # (plus latest on non-prerelease tag pushes).
   merge:
     name: Merge manifest
     runs-on: ubuntu-latest
@@ -100,7 +103,15 @@ jobs:
     steps:
       - name: Resolve tag
         id: tag
-        run: echo "tag=${{ inputs.tag || github.ref_name }}" >> "$GITHUB_OUTPUT"
+        env:
+          INPUT_TAG: ${{ inputs.tag || github.ref_name }}
+        run: |
+          TAG="$INPUT_TAG"
+          if [[ ! "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+            echo "Refusing to merge non-semver tag: $TAG" >&2
+            exit 1
+          fi
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
 
       - name: Lowercase image name
         id: img
@@ -121,23 +132,29 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Create manifest list (vX.Y.Z + latest)
+      - name: Create manifest list (vX.Y.Z, plus latest on stable tag pushes)
+        env:
+          IMAGE: ${{ env.REGISTRY }}/${{ steps.img.outputs.name }}
+          TAG: ${{ steps.tag.outputs.tag }}
+          EVENT_NAME: ${{ github.event_name }}
         run: |
-          IMAGE="${{ env.REGISTRY }}/${{ steps.img.outputs.name }}"
-          TAG="${{ steps.tag.outputs.tag }}"
           DIGESTS=()
           for f in /tmp/digests/*; do
             DIGESTS+=("$IMAGE@$(cat "$f")")
           done
+          TAGS=(--tag "$IMAGE:$TAG")
+          if [[ "$EVENT_NAME" == "push" && "$TAG" != *-* ]]; then
+            TAGS+=(--tag "$IMAGE:latest")
+          fi
           docker buildx imagetools create \
-            --tag "$IMAGE:$TAG" \
-            --tag "$IMAGE:latest" \
+            "${TAGS[@]}" \
             "${DIGESTS[@]}"
 
       - name: Inspect
-        run: |
-          IMAGE="${{ env.REGISTRY }}/${{ steps.img.outputs.name }}"
-          docker buildx imagetools inspect "$IMAGE:${{ steps.tag.outputs.tag }}"
+        env:
+          IMAGE: ${{ env.REGISTRY }}/${{ steps.img.outputs.name }}
+          TAG: ${{ steps.tag.outputs.tag }}
+        run: docker buildx imagetools inspect "$IMAGE:$TAG"
 
   # Create or update the GitHub Release with notes extracted from CHANGELOG.md.
   # Idempotent: re-running against an existing tag updates the release body in place.
@@ -150,7 +167,15 @@ jobs:
     steps:
       - name: Resolve tag
         id: tag
-        run: echo "tag=${{ inputs.tag || github.ref_name }}" >> "$GITHUB_OUTPUT"
+        env:
+          INPUT_TAG: ${{ inputs.tag || github.ref_name }}
+        run: |
+          TAG="$INPUT_TAG"
+          if [[ ! "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+            echo "Refusing to release non-semver tag: $TAG" >&2
+            exit 1
+          fi
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
 
       - uses: actions/checkout@v6
         with:
@@ -158,11 +183,13 @@ jobs:
 
       - name: Extract CHANGELOG section
         id: notes
+        env:
+          TAG: ${{ steps.tag.outputs.tag }}
         run: |
-          TAG="${{ steps.tag.outputs.tag }}"
           VERSION="${TAG#v}"
+          DELIM="EOF_$(openssl rand -hex 12)"
           {
-            echo 'body<<EOF'
+            echo "body<<${DELIM}"
             awk -v v="$VERSION" '
               $0 ~ "^## \\["v"\\]" { flag=1; next }
               flag && $0 ~ "^## \\[" { exit }
@@ -176,7 +203,7 @@ jobs:
             echo '```'
             echo ''
             echo "Multi-arch: \`linux/amd64\`, \`linux/arm64\`."
-            echo 'EOF'
+            echo "${DELIM}"
           } >> "$GITHUB_OUTPUT"
 
       - name: Create or update release
@@ -185,17 +212,18 @@ jobs:
           tag_name: ${{ steps.tag.outputs.tag }}
           name: ${{ steps.tag.outputs.tag }}
           body: ${{ steps.notes.outputs.body }}
-          make_latest: 'true'
+          make_latest: ${{ github.event_name == 'push' && !contains(steps.tag.outputs.tag, '-') && 'true' || 'false' }}
 
   # Publish server.json to the official MCP Registry once the image exists.
   # GitHub OIDC grants io.github.TheK3nsai/*; no secret needed. The registry
   # checks the image's io.modelcontextprotocol.server.name label (Dockerfile).
-  # Tag pushes only: a workflow_dispatch rebuild of an old tag has no label.
+  # Stable tag pushes only: a workflow_dispatch rebuild of an old tag has no label,
+  # and prerelease tags should not overwrite the stable registry entry.
   mcp-registry:
     name: MCP Registry
     runs-on: ubuntu-latest
     needs: [merge]
-    if: github.event_name == 'push'
+    if: github.event_name == 'push' && !contains(github.ref_name, '-')
     permissions:
       contents: read
       id-token: write

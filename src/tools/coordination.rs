@@ -91,7 +91,7 @@ pub struct ListHandoffsParams {
     /// Max results (default 20, clamped to 1..=200)
     #[serde(default, deserialize_with = "deserialize_flexible_i64")]
     pub limit: Option<i64>,
-    /// Truncate body to 200 bytes (default: true). Set false for full bodies.
+    /// Truncate body to 200 bytes and omit context (default: true). Set false for full bodies and context.
     pub compact: Option<bool>,
 }
 
@@ -167,9 +167,9 @@ pub async fn handle_create_handoff(
     }
 
     // Resolve optional reply-parent ID. Existence is enforced at the
-    // database level by the FK; an invalid UUID returns 422-ish error
-    // here, and a well-formed-but-missing UUID returns the FK violation
-    // surfaced from the INSERT.
+    // database level by the FK; an invalid UUID returns an error here,
+    // and a well-formed-but-missing UUID hits `handoffs_in_reply_to_fkey`
+    // on INSERT and is mapped below to `Parent handoff not found`.
     let in_reply_to = match &p.in_reply_to {
         Some(id_str) => match uuid::Uuid::parse_str(id_str) {
             Ok(id) => Some(id),
@@ -254,6 +254,11 @@ pub async fn handle_create_handoff(
     };
     let (handoff, closed_parent) = match created {
         Ok(v) => v,
+        Err(sqlx::Error::Database(ref db_err))
+            if db_err.constraint() == Some("handoffs_in_reply_to_fkey") =>
+        {
+            return not_found("Parent handoff", p.in_reply_to.as_deref().unwrap_or(""));
+        }
         Err(e) => return error_result(&format!("Database error: {e}")),
     };
     let parent_closed = closed_parent.as_ref().map(Option::is_some);
@@ -415,7 +420,7 @@ pub async fn handle_accept_handoff(
         None => None,
     };
     if let Some(name) = supplied {
-        if let Err(msg) = crate::auth::check_bound_identity(bound, name) {
+        if let Err(msg) = crate::auth::check_bound_identity_with_hint(bound, name, true) {
             return error_result(&msg);
         }
     }
@@ -554,6 +559,7 @@ pub async fn handle_list_handoffs(
                     .filter_map(|h| {
                         let mut val = serde_json::to_value(h).ok()?;
                         if let Some(obj) = val.as_object_mut() {
+                            obj.remove("context");
                             if let Some(serde_json::Value::String(body)) = obj.get("body") {
                                 let truncated = if body.len() > 200 {
                                     format!("{}...", truncate_str(body, 200))

@@ -492,7 +492,7 @@ pub async fn generate_briefing(
     let Json(req) = payload.map_err(|e| ApiError::bad_request(e.body_text()))?;
 
     let briefing_type = req.briefing_type.to_lowercase();
-    if !["daily", "weekly"].contains(&briefing_type.as_str()) {
+    if !crate::validation::BRIEFING_TYPES.contains(&briefing_type.as_str()) {
         return Err(bad_request(format!(
             "Invalid type: '{}'. Use 'daily' or 'weekly'.",
             req.briefing_type
