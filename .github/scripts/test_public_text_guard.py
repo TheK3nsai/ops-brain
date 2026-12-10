@@ -17,6 +17,9 @@ GUARD = ROOT / ".github/scripts/fleet_string_guard.py"
 WRITER = ROOT / "scripts/guarded-github-write.py"
 FAKE = "ZZ-QQ9"
 EVENTS = {
+    "pull_request": {"pull_request": {
+        "title": "Fix a bug", "body": "Checked locally", "head": {"ref": "fix/bug"},
+        "base": {"ref": "main"}, "mergeable": True}},
     "pull_request_target": {"pull_request": {
         "title": "Fix a bug", "body": "Checked locally", "head": {"ref": "fix/bug"},
         "base": {"ref": "main"}, "mergeable": False}},

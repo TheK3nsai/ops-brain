@@ -27,8 +27,8 @@ message and body both passed a clean tree scan). No allowlist applies: it names
 tree paths, and a message has none.
 
 `--github-event FILE` scans selected public text from a GitHub webhook payload.
-The separate metadata workflow uses trusted default-branch code, so even a
-conflicting PR can have its text checked without running its code.
+The separate metadata workflow uses trusted default-branch code, so PR and issue
+metadata can be checked without running untrusted branch code.
 
 Deliberate non-goals, so nobody over-trusts this: it does not decode base64,
 percent-encoding, or any other transformation, and it will not match a value
@@ -233,9 +233,11 @@ def github_event_sources(name: str, event: dict) -> list[tuple[str, bytes]]:
     JSON is decoded first so escaped characters cannot hide a guarded value.
     Missing objects/fields or wrong types fail closed on a changed contract.
     """
+    pr_fields = ["pull_request.title", "pull_request.body",
+                 "pull_request.head.ref", "pull_request.base.ref"]
     paths = {
-        "pull_request_target": ["pull_request.title", "pull_request.body",
-                                "pull_request.head.ref", "pull_request.base.ref"],
+        "pull_request": pr_fields,
+        "pull_request_target": pr_fields,
         "issues": ["issue.title", "issue.body"],
         "issue_comment": ["comment.body"],
         "pull_request_review": ["review.body"],

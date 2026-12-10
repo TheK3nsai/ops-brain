@@ -84,8 +84,8 @@ jobs:
       - name: Run shellcheck
         run: |
           mapfile -t files < <(
-            find scripts -type f \( -name '*.sh' -o -name '*.bash' \) 2>/dev/null
-            find scripts -type f -perm -u+x ! -name '*.*' 2>/dev/null \
+            find scripts contrib -type f \( -name '*.sh' -o -name '*.bash' \) 2>/dev/null
+            find scripts .githooks -type f -perm -u+x ! -name '*.*' 2>/dev/null \
               | while read -r f; do
                   head -c 60 "$f" | grep -qE '^#!.*(bash|sh)' && echo "$f"
                 done

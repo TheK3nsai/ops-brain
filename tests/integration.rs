@@ -1,10 +1,10 @@
 //! Integration tests for ops-brain.
 //!
-//! Requires a running PostgreSQL instance. Uses DATABASE_URL from environment
-//! or defaults to the test database. Tests use UUID-based unique slugs for
+//! Requires a running PostgreSQL instance. Prefers OPS_BRAIN_TEST_DATABASE_URL
+//! (falling back to DATABASE_URL or the local default `_test` database). Tests use UUID-based unique slugs for
 //! isolation and clean up their own data on success. See common.rs for details.
 //!
-//! Run: DATABASE_URL=postgres://ops_brain:ops_brain@localhost:5432/ops_brain cargo test
+//! Run: OPS_BRAIN_TEST_DATABASE_URL=postgres://ops_brain:ops_brain@localhost:5432/ops_brain_test cargo test
 
 mod common;
 
@@ -873,7 +873,7 @@ mod coordination_handler_tests {
                 category: Some("Action".into()),
                 title: "broadcast".into(),
                 body: "body".into(),
-                context: None,
+                context: Some(serde_json::json!({"ticket": 42})),
                 in_reply_to: None,
                 complete_parent: None,
                 commit_hash: None,
@@ -895,7 +895,7 @@ mod coordination_handler_tests {
                 category: Some("Action".into()),
                 title: "normalized case".into(),
                 body: "body".into(),
-                context: None,
+                context: Some(serde_json::json!({"ticket": 42})),
                 in_reply_to: None,
                 complete_parent: None,
                 commit_hash: None,
@@ -927,11 +927,79 @@ mod coordination_handler_tests {
         .await;
         assert_eq!(listed.is_error, Some(false), "{}", extract_text(&listed));
         let listed_json = listed.structured_content.expect("structured list");
-        assert!(listed_json["handoffs"]
+        let compact_item = listed_json["handoffs"]
             .as_array()
             .unwrap()
             .iter()
-            .any(|h| h["id"].as_str() == Some(&id.to_string())));
+            .find(|h| h["id"].as_str() == Some(&id.to_string()))
+            .expect("created handoff present in compact list");
+        assert!(
+            compact_item.get("context").is_none(),
+            "compact list_handoffs omits context: {compact_item}"
+        );
+
+        // compact: false preserves structured context.
+        let full_listed = handle_list_handoffs(
+            &brain,
+            ListHandoffsParams {
+                status: Some("pending".into()),
+                to_agent: Some(target.clone()),
+                from_agent: None,
+                category: Some("action".into()),
+                include_notify: None,
+                limit: Some(10),
+                compact: Some(false),
+            },
+            ops_brain::auth::Visibility::Full,
+        )
+        .await;
+        assert_eq!(
+            full_listed.is_error,
+            Some(false),
+            "{}",
+            extract_text(&full_listed)
+        );
+        let full_json = full_listed
+            .structured_content
+            .expect("structured full list");
+        let full_item = full_json["handoffs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|h| h["id"].as_str() == Some(&id.to_string()))
+            .expect("created handoff present in full list");
+        assert_eq!(
+            full_item.get("context"),
+            Some(&serde_json::json!({"ticket": 42})),
+            "non-compact list_handoffs preserves context value: {full_item}"
+        );
+
+        // Nonexistent in_reply_to UUID maps the FK violation to a clean Parent handoff not found.
+        let missing_parent = Uuid::now_v7();
+        let orphan_reply = handle_create_handoff(
+            &brain,
+            CreateHandoffParams {
+                from_agent: "Claude-Laptop".into(),
+                to_agent: Some(target.clone()),
+                priority: Some("normal".into()),
+                category: Some("notify".into()),
+                title: "Reply to missing parent".into(),
+                body: "Should return clean not-found".into(),
+                context: None,
+                in_reply_to: Some(missing_parent.to_string()),
+                complete_parent: None,
+                commit_hash: None,
+            },
+            None,
+            ops_brain::auth::Visibility::Full,
+        )
+        .await;
+        assert_eq!(orphan_reply.is_error, Some(true));
+        let orphan_text = extract_text(&orphan_reply);
+        assert!(
+            orphan_text.contains("Parent handoff not found"),
+            "expected clean parent-not-found error, got: {orphan_text}"
+        );
 
         // Oversized or whitespace commit_hash is rejected before mutating the row.
         let bad_commit = handle_complete_handoff(

@@ -1,19 +1,47 @@
 #!/usr/bin/env bash
-# Token scan for staged changes. This repo is public, and setting
-# core.hooksPath to .githooks replaces any global gitleaks pre-commit hook the
-# committer may have, so the scan has to live here. Runs for any committer, but
-# only on `git commit`: not with --no-verify, and not for cherry-pick, rebase
-# picks or `git am`. CI's gitleaks range scan is the net for those.
+# Pre-commit guard for this public repo:
+#   1. Fleet-private string guard (.github/scripts/fleet_string_guard.py) over
+#      the tracked working tree (fails closed if python3 or the guard is missing;
+#      bypass deliberately with ALLOW_FLEET_STRINGS=1 git commit ...).
+#   2. gitleaks token scan over staged changes (setting core.hooksPath to
+#      .githooks replaces any global gitleaks pre-commit hook).
+#
+# Runs for any committer on `git commit` (not with --no-verify, and not for
+# cherry-pick, rebase picks or `git am`). CI's scans are the net for those.
 #
 # Enable once per clone:  git config core.hooksPath .githooks
 #
-# Without gitleaks on PATH this warns and lets the commit through, so a
-# contributor without it is not locked out; CI is the backstop. With gitleaks
+# Without gitleaks on PATH the token step warns and lets the commit through, so
+# a contributor without it is not locked out; CI is the backstop. With gitleaks
 # present, a finding or a scan error blocks the commit. Output is redacted.
 # A reviewed false positive goes in .gitleaksignore (exact fingerprint) or
 # gets an inline `gitleaks:allow` comment, never a broad allowlist.
 
 set -uo pipefail
+
+REPO_ROOT="$(git rev-parse --show-toplevel)" || {
+    echo "pre-commit blocked: could not resolve git repository root." >&2
+    exit 1
+}
+GUARD="$REPO_ROOT/.github/scripts/fleet_string_guard.py"
+
+if [ "${ALLOW_FLEET_STRINGS:-0}" = "1" ]; then
+    echo "pre-commit: ALLOW_FLEET_STRINGS=1 set, skipping fleet string guard" >&2
+else
+    if [ ! -f "$GUARD" ]; then
+        echo "pre-commit blocked: fleet string guard missing at $GUARD." >&2
+        exit 1
+    fi
+    if ! command -v python3 >/dev/null 2>&1; then
+        echo "pre-commit blocked: python3 not found, so fleet_string_guard.py could not run." >&2
+        exit 1
+    fi
+    if ! (cd "$REPO_ROOT" && python3 "$GUARD"); then
+        echo "pre-commit blocked: fleet-private strings present in the tree." >&2
+        echo "Reword, or bypass deliberately with ALLOW_FLEET_STRINGS=1 git commit ..." >&2
+        exit 1
+    fi
+fi
 
 if ! command -v gitleaks >/dev/null; then
     echo "pre-commit: gitleaks not found on PATH; staged changes were NOT scanned for tokens (CI will scan the push)." >&2

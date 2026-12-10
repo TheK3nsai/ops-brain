@@ -1,8 +1,7 @@
 name: Public text scan
 
 on:
-  # Unlike pull_request, this runs even when the PR conflicts with its base.
-  pull_request_target:
+  pull_request:
     types: [opened, synchronize, reopened, edited]
   issues:
     types: [opened, edited]

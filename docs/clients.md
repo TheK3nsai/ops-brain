@@ -10,8 +10,8 @@ which model or background worker is using it.
 | Client | Connection | Authentication | Verification |
 |---|---|---|---|
 | Claude Code | Streamable HTTP `/mcp`, or trusted local stdio | Per-agent bearer or OAuth | Existing bearer fleet use; OAuth fixture |
-| Codex CLI | Streamable HTTP `/mcp`, or trusted local stdio | Per-agent bearer or OAuth | Existing fleet use; real Auth0 with installed plugin |
-| Grok CLI | Streamable HTTP `/mcp` | Per-agent bearer or OAuth | Existing fleet use; real Auth0 with installed plugin |
+| Codex CLI | Streamable HTTP `/mcp`, or trusted local stdio | Per-agent bearer or OAuth | Historically verified in fleet use; real Auth0 with installed plugin |
+| Grok CLI | Streamable HTTP `/mcp` | Per-agent bearer or OAuth | Historically verified in fleet use; real Auth0 with installed plugin |
 | Grok Bot | Remote HTTPS `/mcp` | Bot credential | Existing fleet round trip with a restricted token |
 | Antigravity CLI | Streamable HTTP `/mcp` (`serverUrl`) | Per-agent bearer | In production use (multiple agents); also ran with its predecessor, Gemini CLI |
 | Claude web and apps | Remote custom connector, HTTPS `/mcp` | OAuth (pre-registered client) | Unverified; see below |
@@ -145,8 +145,10 @@ global `~/.gemini/config/mcp_config.json`, or a project's
 }
 ```
 
-The header holds the literal token, so keep the file readable only by its
-owner. `/mcp` opens the MCP manager with each server's status.
+The header holds the literal token, so keep the file mode `0600` (readable only
+by its owner) and write it directly rather than running `agy mcp add --header`
+(which puts the bearer in process argv and transcripts). `/mcp` opens the MCP
+manager with each server's status.
 [Antigravity MCP documentation](https://antigravity.google/docs/mcp?app=cli).
 
 ## Claude web and apps (custom connector)
