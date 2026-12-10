@@ -4,6 +4,8 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+## [8.3.1] — 2026-12-10
+
 ### Security
 
 - **`serde_json` 1.0.157 fixes RUSTSEC-2026-0649, 0650 and 0659** (published
@@ -17,6 +19,18 @@ All notable changes to this project will be documented in this file.
   variables (`DATABASE_URL`, `OPS_BRAIN_AUTH_TOKEN`, machine and agent token
   lists, `OPS_BRAIN_OAUTH_CONFIG`, and `OPS_BRAIN_READER_TOKEN`). Those clap
   arguments now set `hide_env_values`, so help names the variable only.
+- `create_handoff` with an `in_reply_to` that names no handoff now returns
+  `Parent handoff not found` instead of a raw foreign-key violation.
+- Identity-mismatch errors give the right fix for each caller. `create_handoff`
+  no longer suggests omitting the required `from_agent`, and a family token
+  (`<base>-*`) is told to write as `<base>` or `<base>-<Name>`.
+
+### Changed
+
+- `list_handoffs` with `compact: true` (the default) now omits `context`, as
+  `check_in` and `search_bus` already did. Pass `compact: false` to get it.
+- The `delete_handoff` description states that replies survive the delete with
+  `in_reply_to` cleared.
 
 ## [8.3.0] — 2026-12-03
 
