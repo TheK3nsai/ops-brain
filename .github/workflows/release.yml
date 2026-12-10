@@ -154,7 +154,18 @@ jobs:
         env:
           IMAGE: ${{ env.REGISTRY }}/${{ steps.img.outputs.name }}
           TAG: ${{ steps.tag.outputs.tag }}
-        run: docker buildx imagetools inspect "$IMAGE:$TAG"
+        # GHCR can answer "not found" for a tag in the second after
+        # imagetools create pushed it (v8.3.1), so give it a few tries.
+        run: |
+          for attempt in 1 2 3 4 5; do
+            if docker buildx imagetools inspect "$IMAGE:$TAG"; then
+              exit 0
+            fi
+            echo "inspect attempt $attempt failed; retrying" >&2
+            sleep $((attempt * 5))
+          done
+          echo "$IMAGE:$TAG still does not resolve" >&2
+          exit 1
 
   # Create or update the GitHub Release with notes extracted from CHANGELOG.md.
   # Idempotent: re-running against an existing tag updates the release body in place.
