@@ -50,10 +50,18 @@ pins to the tag's commit and bring each branch level with upstream:
 - **Docker** (`docker/mcp-registry#5871`): `source.commit` in
   `servers/ops-brain/server.yaml`. `tools.json` changes only when a tool, an
   argument or a description did: compare it with the released server's own
-  `tools/list`, since a description can drift without a tool being added.
+  `tools/list`, since a description can drift without a tool being added. To
+  get the list, start a throwaway Postgres with `vector` the way
+  [`ops-brain-glama.sh`](../contrib/glama/ops-brain-glama.sh) does, run the
+  binary on stdio and send `initialize`, then `tools/list`. Keep the file's
+  own shape (required arguments first, every type a string, only the hints
+  that are set): it is Docker's, not the protocol's.
 - **Grok Build** (`xai-org/plugin-marketplace#1520`): the `sha` in
   `.grok-plugin/marketplace.json` and `.grok-plugin/plugin-index.json`, and
-  the version there when `plugins/ops-brain-bus/` changed.
+  the version there when `plugins/ops-brain-bus/` changed. Their
+  `scripts/generate-plugin-index.py` rebuilds the index by fetching every
+  plugin in the catalog; when the plugin's own files did not change between
+  the two pins, the two `sha` edits are the whole of what it would write.
 
 HOL Guard has no pin and is bumped only when tool names change. Once a catalog
 merges its entry, its own pin-bump automation takes over and the hand step for
