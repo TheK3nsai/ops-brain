@@ -254,15 +254,17 @@ question from first principles.
   ask it had filed under it, so the fix went into the close, which now names
   such asks, and the operator confirmed read-only the same day. Contract:
   `docs/reader.md`.
-- **Distribution is frozen (2026-11-12).** The release workflow keeps
-  publishing the image and the Official MCP Registry entry, and the listings
-  that draw from those keep updating themselves. Everything that needs a hand
-  on each release is dropped: the OpenAI submission and its packaging target
-  (no agent here runs Codex any more), refreshing catalog pins, chasing
-  pending reviews, new submissions. After a month of listing work the outside
-  signal was one star, two forks and one issue. Re-open on a real one: an
-  issue or a request for help from someone running it. Current state:
-  `docs/listings.md`.
+- **Distribution was frozen from 2026-11-12 to 2026-12-10, and the operator
+  lifted the freeze.** It had dropped everything that needs a hand on each
+  release (refreshing catalog pins, chasing pending reviews, new
+  submissions) after a month of listing work drew one star, two forks and one
+  issue. Since 2026-12-10 the upkeep is the release owner's judgement, and
+  the practice is to keep the listings that exist true on each release,
+  cheaply, and not to chase reviews or add catalogs nobody asked for:
+  `docs/listings.md` → *On each release*. The OpenAI submission and its
+  packaging target stay deleted (no agent here runs Codex any more). The bar
+  above still holds for anything new: a listing is a feature somebody keeps
+  true.
 - **Pre-scrub residue in reachable history: exposure accepted.** A GC request
   cannot reach merged history, and a history rewrite costs every clone and
   recovers nothing, because the values are already disclosed. This is the same

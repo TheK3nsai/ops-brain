@@ -2,7 +2,7 @@
 
 Open work only, a few lines each. Shipped history lives in `CHANGELOG.md`; doctrine, hard stops and decided-don't-re-propose items in `ROADMAP.md`; code and deploy footguns in `GOTCHAS.md`. Long working notes for an open item go in `docs/investigations/` and are deleted with the item.
 
-**Release intent:** the existing fleet. Distribution is frozen at what updates itself (`ROADMAP.md` → *Decided*); do not add public-service or multi-tenant infrastructure.
+**Release intent:** the existing fleet. The listings that exist are kept true on each release and no catalog is added unasked (`docs/listings.md`, `ROADMAP.md` → *Decided*); do not add public-service or multi-tenant infrastructure.
 
 ## Open
 
