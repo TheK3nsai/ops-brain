@@ -54,9 +54,187 @@ pub async fn list_lines(
     .await
 }
 
-/// Most messages one thread page will render. `get_thread` returns up to one
-/// more, so the caller can tell a full thread from a cut one.
-pub const THREAD_CAP: usize = 500;
+/// Most messages one thread page will fetch and render. Keeping one page at
+/// 100 messages bounds worst-case raw-body memory inside a 128 MB container;
+/// longer threads paginate with `?after=` and open directly on the page holding
+/// a requested message permalink.
+pub const THREAD_CAP: usize = 100;
+
+/// Lightweight metadata for one message in a thread, used to compute true
+/// thread totals and choose the page window before fetching full bodies.
+#[derive(Debug, Clone, sqlx::FromRow)]
+pub struct ThreadIndexRow {
+    pub id: Uuid,
+    pub title: String,
+    pub status: String,
+    pub category: String,
+    pub created_at: DateTime<Utc>,
+}
+
+/// One page of a conversation thread, carrying true counts across the entire
+/// thread even when it spans multiple pages.
+#[derive(Debug, Clone)]
+pub struct ThreadPage {
+    pub root_id: Uuid,
+    pub root_title: String,
+    pub root_created_at: DateTime<Utc>,
+    pub last_created_at: DateTime<Utc>,
+    pub total: usize,
+    pub open: usize,
+    /// 1-based ordinal of `messages[0]` within the full thread.
+    pub start_index: usize,
+    pub messages: Vec<Handoff>,
+    /// True when earlier messages precede this page.
+    pub has_earlier: bool,
+    /// Cursor for the earlier page, or `None` when the earlier page is page 1.
+    pub earlier_after: Option<Cursor>,
+    /// Cursor for the next page when later messages follow this page.
+    pub next_after: Option<Cursor>,
+}
+
+/// Pure window selection over a thread's sorted `(created_at, id)` index.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ThreadWindow {
+    pub start: usize,
+    pub end: usize,
+    pub has_earlier: bool,
+    pub earlier_after: Option<Cursor>,
+    pub next_after: Option<Cursor>,
+}
+
+pub fn select_thread_window(
+    entries: &[ThreadIndexRow],
+    target_id: Uuid,
+    after: Option<Cursor>,
+    page_size: usize,
+) -> ThreadWindow {
+    let page_size = page_size.max(1);
+    let len = entries.len();
+    if len == 0 {
+        return ThreadWindow {
+            start: 0,
+            end: 0,
+            has_earlier: false,
+            earlier_after: None,
+            next_after: None,
+        };
+    }
+    let start = match after {
+        Some((ts, cursor_id)) => {
+            let pos = entries.partition_point(|e| (e.created_at, e.id) <= (ts, cursor_id));
+            if pos >= len {
+                len.saturating_sub(page_size)
+            } else {
+                pos
+            }
+        }
+        None => match entries.iter().position(|e| e.id == target_id) {
+            Some(pos) if pos >= page_size => (pos / page_size) * page_size,
+            _ => 0,
+        },
+    };
+    let end = (start + page_size).min(len);
+    let has_earlier = start > 0;
+    let earlier_after = if start > page_size {
+        let prev = &entries[start - page_size - 1];
+        Some((prev.created_at, prev.id))
+    } else {
+        None
+    };
+    let next_after = if end < len {
+        let last = &entries[end - 1];
+        Some((last.created_at, last.id))
+    } else {
+        None
+    };
+    ThreadWindow {
+        start,
+        end,
+        has_earlier,
+        earlier_after,
+        next_after,
+    }
+}
+
+/// Fetch one page of the thread `id` belongs to, resolving `after` or landing
+/// on the page that contains `id` so `#m-<id>` permalinks always resolve.
+/// Full bodies and context are fetched only for the selected page.
+pub async fn get_thread_page(
+    pool: &PgPool,
+    id: Uuid,
+    after: Option<Cursor>,
+    page_size: usize,
+) -> Result<Option<ThreadPage>, sqlx::Error> {
+    let entries = sqlx::query_as::<_, ThreadIndexRow>(
+        "WITH RECURSIVE up AS (
+             SELECT id, in_reply_to, 0 AS depth FROM handoffs WHERE id = $1
+             UNION ALL
+             SELECT h.id, h.in_reply_to, up.depth + 1
+               FROM handoffs h JOIN up ON h.id = up.in_reply_to
+              WHERE up.depth < 1000
+         ),
+         down AS (
+             SELECT root.id, 0 AS depth
+               FROM (SELECT id FROM up ORDER BY depth DESC LIMIT 1) root
+             UNION ALL
+             SELECT h.id, down.depth + 1
+               FROM handoffs h JOIN down ON h.in_reply_to = down.id
+              WHERE down.depth < 1000
+         )
+         SELECT id, title, status, category, created_at
+           FROM handoffs
+          WHERE id IN (SELECT id FROM down)
+          ORDER BY created_at ASC, id ASC",
+    )
+    .bind(id)
+    .fetch_all(pool)
+    .await?;
+
+    if entries.is_empty() {
+        return Ok(None);
+    }
+
+    let window = select_thread_window(&entries, id, after, page_size);
+    let page_ids: Vec<Uuid> = entries[window.start..window.end]
+        .iter()
+        .map(|e| e.id)
+        .collect();
+    let messages = sqlx::query_as::<_, Handoff>(concat!(
+        "SELECT ",
+        handoff_cols!(),
+        " FROM handoffs
+          WHERE id = ANY($1)
+          ORDER BY created_at ASC, id ASC"
+    ))
+    .bind(&page_ids)
+    .fetch_all(pool)
+    .await?;
+
+    if messages.is_empty() {
+        return Ok(None);
+    }
+
+    let root = &entries[0];
+    let last = &entries[entries.len() - 1];
+    let open = entries
+        .iter()
+        .filter(|e| e.category == "action" && matches!(e.status.as_str(), "pending" | "accepted"))
+        .count();
+
+    Ok(Some(ThreadPage {
+        root_id: root.id,
+        root_title: root.title.clone(),
+        root_created_at: root.created_at,
+        last_created_at: last.created_at,
+        total: entries.len(),
+        open,
+        start_index: window.start + 1,
+        messages,
+        has_earlier: window.has_earlier,
+        earlier_after: window.earlier_after,
+        next_after: window.next_after,
+    }))
+}
 
 /// The whole thread a handoff belongs to, oldest first: walk `in_reply_to` up
 /// to the root, then collect every descendant of that root. Empty when `id`
@@ -204,4 +382,74 @@ pub async fn agent_roster(pool: &PgPool) -> Result<Vec<AgentLine>, sqlx::Error> 
     )
     .fetch_all(pool)
     .await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn row(secs: i64, n: u128) -> ThreadIndexRow {
+        ThreadIndexRow {
+            id: Uuid::from_u128(n),
+            title: format!("msg {n}"),
+            status: "completed".to_string(),
+            category: "action".to_string(),
+            created_at: DateTime::from_timestamp(secs, 0).unwrap(),
+        }
+    }
+
+    #[test]
+    fn thread_window_lands_on_permalink_and_paginates_both_directions() {
+        let entries: Vec<ThreadIndexRow> = (1..=25)
+            .map(|i| row(1_700_000_000 + i, i as u128))
+            .collect();
+
+        // First page from root.
+        let p1 = select_thread_window(&entries, entries[0].id, None, 10);
+        assert_eq!(
+            (p1.start, p1.end, p1.has_earlier, p1.earlier_after),
+            (0, 10, false, None)
+        );
+        assert_eq!(p1.next_after, Some((entries[9].created_at, entries[9].id)));
+
+        // Second page via cursor.
+        let p2 = select_thread_window(&entries, entries[0].id, p1.next_after, 10);
+        assert_eq!(
+            (p2.start, p2.end, p2.has_earlier, p2.earlier_after),
+            (10, 20, true, None)
+        );
+        assert_eq!(
+            p2.next_after,
+            Some((entries[19].created_at, entries[19].id))
+        );
+
+        // Third page via cursor.
+        let p3 = select_thread_window(&entries, entries[0].id, p2.next_after, 10);
+        assert_eq!(
+            (p3.start, p3.end, p3.has_earlier, p3.next_after),
+            (20, 25, true, None)
+        );
+        assert_eq!(
+            p3.earlier_after,
+            Some((entries[9].created_at, entries[9].id))
+        );
+
+        // Direct permalink to message #23 (index 22) lands on page 3, containing it.
+        let permalink = select_thread_window(&entries, entries[22].id, None, 10);
+        assert_eq!((permalink.start, permalink.end), (20, 25));
+        assert!(permalink.has_earlier);
+        assert_eq!(
+            permalink.earlier_after,
+            Some((entries[9].created_at, entries[9].id))
+        );
+
+        // Cursor past the end clamps to the final page instead of empty.
+        let past = select_thread_window(
+            &entries,
+            entries[0].id,
+            Some((entries[24].created_at, entries[24].id)),
+            10,
+        );
+        assert_eq!((past.start, past.end), (15, 25));
+    }
 }

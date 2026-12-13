@@ -1,73 +1,36 @@
+use std::sync::Arc;
+
 use clap::Parser;
 use ops_brain::{api, auth, config::Config, db, oauth, reader, tools::OpsBrain};
 use rmcp::service::ServiceExt;
 use tracing_subscriber::EnvFilter;
 
-#[tokio::main]
-async fn main() -> anyhow::Result<()> {
-    dotenvy::dotenv().ok();
+enum StartupMode {
+    Stdio,
+    Http {
+        auth_state: auth::AuthState,
+        oauth: Option<Arc<oauth::OAuthState>>,
+        reader_config: Option<reader::ReaderConfig>,
+        parsed_hosts: Vec<String>,
+        allowed_hosts_was_set: bool,
+    },
+}
 
-    tracing_subscriber::fmt()
-        .with_writer(std::io::stderr)
-        .with_env_filter(
-            EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("ops_brain=info")),
-        )
-        .init();
+struct PreparedStartup {
+    instructions: String,
+    mode: StartupMode,
+}
 
-    let config = Config::parse();
-
-    tracing::info!("Connecting to database...");
-    let pool = db::create_pool(&config.database_url).await?;
-
-    if config.migrate {
-        tracing::info!("Running migrations...");
-        db::run_migrations(&pool).await?;
-    }
-
+/// Validate every offline configuration setting before connecting to Postgres
+/// or running migrations, so a misconfigured deploy fails fast without
+/// applying schema changes.
+fn prepare_startup(config: &Config) -> anyhow::Result<PreparedStartup> {
     let instructions = ops_brain::tools::resolve_instructions(config.instructions_extra.as_deref())
         .map_err(anyhow::Error::msg)?;
-    if instructions != ops_brain::tools::INSTRUCTIONS {
-        tracing::info!(
-            bytes = instructions.len(),
-            "MCP instructions include a deployment addendum"
-        );
-    }
 
-    match config.transport.as_str() {
-        "stdio" => {
-            tracing::info!("Starting ops-brain MCP server (stdio transport)");
-            if config
-                .reader_listen
-                .as_deref()
-                .is_some_and(|l| !l.trim().is_empty())
-            {
-                tracing::warn!(
-                    "OPS_BRAIN_READER_LISTEN is ignored on the stdio transport; \
-                     the bus reader runs with the http server"
-                );
-            }
-            let server = OpsBrain::with_instructions(pool.clone(), instructions);
-            let transport = rmcp::transport::io::stdio();
-            let service = server.serve(transport).await?;
-            service.waiting().await?;
-        }
+    let mode = match config.transport.as_str() {
+        "stdio" => StartupMode::Stdio,
         "http" => {
-            use rmcp::transport::streamable_http_server::{
-                session::local::LocalSessionManager,
-                tower::{StreamableHttpServerConfig, StreamableHttpService},
-            };
-            use std::sync::Arc;
-            use std::time::Duration;
-
-            // rmcp's SessionConfig::DEFAULT_KEEP_ALIVE is 300s — sessions
-            // get evicted server-side after 5 minutes of idle, and existing
-            // MCP clients don't auto-reinitialize on the resulting 404. Bumping
-            // to 1h covers normal coding pauses while still reaping genuine
-            // zombies in reasonable time.
-            let mut session_manager = LocalSessionManager::default();
-            session_manager.session_config.keep_alive = Some(Duration::from_secs(3600));
-            let session_manager = Arc::new(session_manager);
-
             // Fail closed on auth config. clap maps a present-but-empty env
             // var (`OPS_BRAIN_AUTH_TOKEN=`) to Some(""), and an empty
             // "secret" must never become a valid bearer credential — so
@@ -77,24 +40,14 @@ async fn main() -> anyhow::Result<()> {
             let main_token: Option<String> =
                 auth::validate_main_token(config.auth_token.as_deref())
                     .map_err(anyhow::Error::msg)?;
-            if main_token.is_none() {
-                if config.dev_no_auth {
-                    tracing::warn!(
-                        "AUTH DISABLED (--dev-no-auth): every caller gets full access. \
-                         Never expose this listener beyond localhost."
-                    );
-                } else {
-                    anyhow::bail!(
-                        "OPS_BRAIN_AUTH_TOKEN is missing or blank; refusing to serve HTTP \
-                         without auth. Set a real token, or pass --dev-no-auth / \
-                         OPS_BRAIN_DEV_NO_AUTH=true for a deliberately open dev server."
-                    );
-                }
+            if main_token.is_none() && !config.dev_no_auth {
+                anyhow::bail!(
+                    "OPS_BRAIN_AUTH_TOKEN is missing or blank; refusing to serve HTTP \
+                     without auth. Set a real token, or pass --dev-no-auth / \
+                     OPS_BRAIN_DEV_NO_AUTH=true for a deliberately open dev server."
+                );
             }
 
-            let api_state = Arc::new(api::ApiState { pool: pool.clone() });
-
-            let mut http_config = StreamableHttpServerConfig::default();
             let parsed_hosts: Vec<String> = config
                 .allowed_hosts
                 .as_deref()
@@ -105,19 +58,6 @@ async fn main() -> anyhow::Result<()> {
                         .collect()
                 })
                 .unwrap_or_default();
-            if !parsed_hosts.is_empty() {
-                tracing::info!("HTTP allowed_hosts: {:?}", parsed_hosts);
-                http_config = http_config.with_allowed_hosts(parsed_hosts);
-            } else if config.allowed_hosts.is_some() {
-                tracing::warn!(
-                    "OPS_BRAIN_ALLOWED_HOSTS set but empty/whitespace; using loopback default. \
-                     Empty allowlist disables DNS-rebind protection in rmcp — refusing."
-                );
-            } else {
-                tracing::info!(
-                    "HTTP allowed_hosts: loopback default (set OPS_BRAIN_ALLOWED_HOSTS for public deploy)"
-                );
-            }
 
             // Machine tokens: scoped credentials for the REST ingestion path
             // (POST /api/handoff) and wake poll (GET /api/pending). Parse
@@ -126,21 +66,7 @@ async fn main() -> anyhow::Result<()> {
             let machine_tokens =
                 auth::parse_machine_tokens(config.machine_tokens.as_deref(), main_token.as_deref())
                     .map_err(|e| anyhow::anyhow!("OPS_BRAIN_MACHINE_TOKENS: {e}"))?;
-            if !machine_tokens.is_empty() {
-                tracing::info!(
-                    count = machine_tokens.len(),
-                    bindings = ?machine_tokens
-                        .iter()
-                        .map(|t| format!(
-                            "{} (client={}, scopes={})",
-                            t.from_agent,
-                            t.client.as_deref().unwrap_or("-"),
-                            t.scopes.join("+")
-                        ))
-                        .collect::<Vec<_>>(),
-                    "machine tokens configured"
-                );
-            }
+
             // Per-agent tokens: identity-bound credentials for interactive MCP.
             // Cross-checked against the main + machine secrets so a shared
             // secret can't blur the credential classes. Parse failures abort
@@ -152,16 +78,6 @@ async fn main() -> anyhow::Result<()> {
                 &machine_tokens,
             )
             .map_err(|e| anyhow::anyhow!("OPS_BRAIN_AGENT_TOKENS: {e}"))?;
-            if !agent_tokens.is_empty() {
-                tracing::info!(
-                    count = agent_tokens.len(),
-                    bindings = ?agent_tokens
-                        .iter()
-                        .map(auth::AgentToken::binding_summary)
-                        .collect::<Vec<_>>(),
-                    "agent tokens configured"
-                );
-            }
 
             // Scoped tokens are meaningless without a main token: dev mode
             // (no main token) classifies every caller as Full and returns
@@ -195,7 +111,6 @@ async fn main() -> anyhow::Result<()> {
                 &other_secrets,
             )
             .map_err(anyhow::Error::msg)?;
-            let reader_pool = pool.clone();
 
             let auth_state = auth::AuthState {
                 main_token,
@@ -209,6 +124,148 @@ async fn main() -> anyhow::Result<()> {
                 auth_state.main_token.is_some(),
             )
             .map_err(anyhow::Error::msg)?;
+
+            StartupMode::Http {
+                auth_state,
+                oauth,
+                reader_config,
+                parsed_hosts,
+                allowed_hosts_was_set: config.allowed_hosts.is_some(),
+            }
+        }
+        _ => {
+            anyhow::bail!(
+                "Unknown transport: {}. Use 'stdio' or 'http'.",
+                config.transport
+            );
+        }
+    };
+
+    Ok(PreparedStartup { instructions, mode })
+}
+
+#[tokio::main]
+async fn main() -> anyhow::Result<()> {
+    dotenvy::dotenv().ok();
+
+    tracing_subscriber::fmt()
+        .with_writer(std::io::stderr)
+        .with_env_filter(
+            EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("ops_brain=info")),
+        )
+        .init();
+
+    let config = Config::parse();
+    let PreparedStartup { instructions, mode } = prepare_startup(&config)?;
+
+    tracing::info!("Connecting to database...");
+    let pool = db::create_pool(&config.database_url).await?;
+
+    if config.migrate {
+        tracing::info!("Running migrations...");
+        db::run_migrations(&pool).await?;
+    }
+
+    if instructions != ops_brain::tools::INSTRUCTIONS {
+        tracing::info!(
+            bytes = instructions.len(),
+            "MCP instructions include a deployment addendum"
+        );
+    }
+
+    match mode {
+        StartupMode::Stdio => {
+            tracing::info!("Starting ops-brain MCP server (stdio transport)");
+            if config
+                .reader_listen
+                .as_deref()
+                .is_some_and(|l| !l.trim().is_empty())
+            {
+                tracing::warn!(
+                    "OPS_BRAIN_READER_LISTEN is ignored on the stdio transport; \
+                     the bus reader runs with the http server"
+                );
+            }
+            let server = OpsBrain::with_instructions(pool.clone(), instructions);
+            let transport = rmcp::transport::io::stdio();
+            let service = server.serve(transport).await?;
+            service.waiting().await?;
+        }
+        StartupMode::Http {
+            auth_state,
+            oauth,
+            reader_config,
+            parsed_hosts,
+            allowed_hosts_was_set,
+        } => {
+            use rmcp::transport::streamable_http_server::{
+                session::local::LocalSessionManager,
+                tower::{StreamableHttpServerConfig, StreamableHttpService},
+            };
+            use std::time::Duration;
+
+            // rmcp's SessionConfig::DEFAULT_KEEP_ALIVE is 300s — sessions
+            // get evicted server-side after 5 minutes of idle, and existing
+            // MCP clients don't auto-reinitialize on the resulting 404. Bumping
+            // to 1h covers normal coding pauses while still reaping genuine
+            // zombies in reasonable time.
+            let mut session_manager = LocalSessionManager::default();
+            session_manager.session_config.keep_alive = Some(Duration::from_secs(3600));
+            let session_manager = Arc::new(session_manager);
+
+            if auth_state.main_token.is_none() {
+                tracing::warn!(
+                    "AUTH DISABLED (--dev-no-auth): every caller gets full access. \
+                     Never expose this listener beyond localhost."
+                );
+            }
+
+            let api_state = Arc::new(api::ApiState { pool: pool.clone() });
+
+            let mut http_config = StreamableHttpServerConfig::default();
+            if !parsed_hosts.is_empty() {
+                tracing::info!("HTTP allowed_hosts: {:?}", parsed_hosts);
+                http_config = http_config.with_allowed_hosts(parsed_hosts);
+            } else if allowed_hosts_was_set {
+                tracing::warn!(
+                    "OPS_BRAIN_ALLOWED_HOSTS set but empty/whitespace; using loopback default. \
+                     Empty allowlist disables DNS-rebind protection in rmcp — refusing."
+                );
+            } else {
+                tracing::info!(
+                    "HTTP allowed_hosts: loopback default (set OPS_BRAIN_ALLOWED_HOSTS for public deploy)"
+                );
+            }
+
+            if !auth_state.machine_tokens.is_empty() {
+                tracing::info!(
+                    count = auth_state.machine_tokens.len(),
+                    bindings = ?auth_state
+                        .machine_tokens
+                        .iter()
+                        .map(|t| format!(
+                            "{} (client={}, scopes={})",
+                            t.from_agent,
+                            t.client.as_deref().unwrap_or("-"),
+                            t.scopes.join("+")
+                        ))
+                        .collect::<Vec<_>>(),
+                    "machine tokens configured"
+                );
+            }
+            if !auth_state.agent_tokens.is_empty() {
+                tracing::info!(
+                    count = auth_state.agent_tokens.len(),
+                    bindings = ?auth_state
+                        .agent_tokens
+                        .iter()
+                        .map(auth::AgentToken::binding_summary)
+                        .collect::<Vec<_>>(),
+                    "agent tokens configured"
+                );
+            }
+
+            let reader_pool = pool.clone();
 
             // The curl quick start is "ready" as soon as the main bearer
             // exists. That bearer can file as any agent. Say so until the
@@ -346,12 +403,6 @@ async fn main() -> anyhow::Result<()> {
             }
             reader_pool.close().await;
         }
-        _ => {
-            anyhow::bail!(
-                "Unknown transport: {}. Use 'stdio' or 'http'.",
-                config.transport
-            );
-        }
     }
 
     Ok(())
@@ -391,5 +442,65 @@ async fn shutdown_signal() {
     tokio::select! {
         _ = ctrl_c => tracing::info!("received SIGINT, shutting down"),
         _ = terminate => tracing::info!("received SIGTERM, shutting down"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn parse(args: &[&str]) -> Config {
+        use clap::{CommandFactory, FromArgMatches};
+        let matches = Config::command()
+            .mut_args(|a| a.env(None::<&str>))
+            .try_get_matches_from(args)
+            .unwrap();
+        Config::from_arg_matches(&matches).unwrap()
+    }
+
+    #[test]
+    fn prepare_startup_validates_offline_before_db() {
+        // Unknown transport fails before DB connection.
+        let bad_transport = parse(&[
+            "ops-brain",
+            "--database-url",
+            "postgres://invalid",
+            "--transport",
+            "grpc",
+        ]);
+        let err = prepare_startup(&bad_transport)
+            .err()
+            .expect("unknown transport must fail")
+            .to_string();
+        assert!(err.contains("Unknown transport"));
+
+        // HTTP without auth token fails before DB connection.
+        let no_auth = parse(&[
+            "ops-brain",
+            "--database-url",
+            "postgres://invalid",
+            "--transport",
+            "http",
+        ]);
+        let err = prepare_startup(&no_auth)
+            .err()
+            .expect("missing auth must fail")
+            .to_string();
+        assert!(err.contains("OPS_BRAIN_AUTH_TOKEN"));
+
+        // Valid HTTP config passes offline preparation cleanly.
+        let ok_http = parse(&[
+            "ops-brain",
+            "--database-url",
+            "postgres://invalid",
+            "--transport",
+            "http",
+            "--auth-token",
+            "0123456789abcdef0123456789abcdef",
+        ]);
+        assert!(matches!(
+            prepare_startup(&ok_http).unwrap().mode,
+            StartupMode::Http { .. }
+        ));
     }
 }

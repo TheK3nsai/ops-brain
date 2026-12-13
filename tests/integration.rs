@@ -1748,6 +1748,92 @@ mod machine_handoff_tests {
             .unwrap();
     }
 
+    /// Dedupe scope is per (producer, key, recipient) and applies to open
+    /// action handoffs only: two producers sharing a recipient and key file
+    /// independently, and a notify row with a dedupe_key never black-holes
+    /// subsequent action alerts.
+    #[tokio::test]
+    async fn machine_dedupe_key_is_scoped_per_producer_and_action_only() {
+        let pool = pool().await;
+        let key = format!("shared-producer-check-{}", Uuid::now_v7());
+        let agent = format!("test-agent-{}", Uuid::now_v7().simple());
+
+        // A historical or direct notify row holding the same key must never
+        // block an action filing for that key.
+        let notify = ops_brain::repo::handoff_repo::create_machine_handoff(
+            &pool,
+            "Test-Host1",
+            &agent,
+            "normal",
+            "notify",
+            "[auto] FYI notice",
+            "body",
+            None,
+            Some(&key),
+        )
+        .await
+        .unwrap();
+        assert_eq!(notify.repeat_count, 0);
+
+        let action_a = ops_brain::repo::handoff_repo::create_machine_handoff(
+            &pool,
+            "Test-Host1",
+            &agent,
+            "critical",
+            "action",
+            "[auto] host1 critical",
+            "body",
+            None,
+            Some(&key),
+        )
+        .await
+        .unwrap();
+        assert_ne!(action_a.id, notify.id);
+        assert_eq!(action_a.category, "action");
+        assert_eq!(action_a.repeat_count, 0);
+
+        // A different producer targeting the same agent with the same key must
+        // file its own handoff instead of collapsing into Host1's row.
+        let action_b = ops_brain::repo::handoff_repo::create_machine_handoff(
+            &pool,
+            "Test-Host2",
+            &agent,
+            "high",
+            "action",
+            "[auto] host2 alert",
+            "body",
+            None,
+            Some(&key),
+        )
+        .await
+        .unwrap();
+        assert_ne!(action_b.id, action_a.id);
+        assert_eq!(action_b.repeat_count, 0);
+
+        // Same producer (case-insensitive) still suppresses into its own open action row.
+        let repeat_a = ops_brain::repo::handoff_repo::create_machine_handoff(
+            &pool,
+            "test-host1",
+            &agent.to_uppercase(),
+            "critical",
+            "action",
+            "[auto] host1 critical",
+            "body",
+            None,
+            Some(&key),
+        )
+        .await
+        .unwrap();
+        assert_eq!(repeat_a.id, action_a.id);
+        assert_eq!(repeat_a.repeat_count, 1);
+
+        sqlx::query("DELETE FROM handoffs WHERE id = ANY($1)")
+            .bind(vec![notify.id, action_a.id, action_b.id])
+            .execute(&pool)
+            .await
+            .unwrap();
+    }
+
     /// The wake-poll query: agent match is case-insensitive, `since` filters
     /// on updated_at so dedupe bumps re-surface a still-firing monitor.
     #[tokio::test]
@@ -3024,6 +3110,69 @@ mod api_handoff_tests {
             .execute(&pool)
             .await
             .unwrap();
+    }
+
+    #[tokio::test]
+    async fn notify_dedupe_key_and_nul_inputs_return_bad_request_with_field() {
+        let pool = pool().await;
+        let cases = [
+            (
+                "dedupe_key",
+                serde_json::json!({
+                    "to_agent": "Codex-Buildbox",
+                    "category": "notify",
+                    "dedupe_key": "daily-fyi",
+                    "title": "fyi",
+                    "body": "body"
+                }),
+            ),
+            (
+                "title",
+                serde_json::json!({
+                    "to_agent": "Codex-Buildbox",
+                    "title": "bad\u{0000}title",
+                    "body": "body"
+                }),
+            ),
+            (
+                "body",
+                serde_json::json!({
+                    "to_agent": "Codex-Buildbox",
+                    "title": "ok",
+                    "body": "bad\u{0000}body"
+                }),
+            ),
+            (
+                "context",
+                serde_json::json!({
+                    "to_agent": "Codex-Buildbox",
+                    "title": "ok",
+                    "body": "ok",
+                    "context": {"source": "bad\u{0000}src"}
+                }),
+            ),
+        ];
+
+        for (expected_field, payload) in cases {
+            let resp = app(pool.clone())
+                .oneshot(post_handoff(payload))
+                .await
+                .unwrap();
+            assert_eq!(
+                resp.status(),
+                StatusCode::BAD_REQUEST,
+                "field {expected_field} must return 400"
+            );
+            let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+                .await
+                .unwrap();
+            let json: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(
+                json.get("field").and_then(|v| v.as_str()),
+                Some(expected_field),
+                "response body: {json}"
+            );
+        }
     }
 }
 
@@ -4455,8 +4604,10 @@ mod reader_tests {
         };
         assert_eq!(ask("localhost:3210").await, StatusCode::OK);
         assert_eq!(ask("127.0.0.1:3210").await, StatusCode::OK);
+        assert_eq!(ask("127.0.0.2:3210").await, StatusCode::OK);
         // A rebinding page reaches the port but carries its own hostname.
         assert_eq!(ask("evil.example:3210").await, StatusCode::FORBIDDEN);
+        assert_eq!(ask("[::1]evil.example").await, StatusCode::FORBIDDEN);
     }
 
     #[tokio::test]
@@ -4524,5 +4675,76 @@ mod reader_tests {
         let inbox = text(get(&app, "/", Some(TOKEN)).await).await;
         assert!(inbox.contains("OPS_BRAIN_READER_OPERATOR"));
         assert!(!inbox.contains("Nothing is waiting on you."));
+    }
+
+    #[tokio::test]
+    async fn long_thread_paginates_resolves_deep_permalinks_and_search_handles_nul() {
+        let pool = pool().await;
+        let (a, b) = (slug("Claude-P1"), slug("Claude-P2"));
+        let mut ids = Vec::new();
+        let root = file(&pool, &a, &b, "paginated root", "m0", None).await;
+        ids.push(root);
+        for i in 1..12 {
+            let id = file(
+                &pool,
+                if i % 2 == 0 { &a } else { &b },
+                if i % 2 == 0 { &b } else { &a },
+                &format!("reply {i}"),
+                &format!("body {i}"),
+                Some(root),
+            )
+            .await;
+            ids.push(id);
+        }
+        // Complete the first 11 messages so only #12 (index 11) stays open.
+        for &id in &ids[..11] {
+            handoff_repo::complete_handoff_with_commit(&pool, id, None)
+                .await
+                .unwrap();
+        }
+
+        // Permalink to message #12 with page_size=5 must land on page 3,
+        // include message #12, and still report true total=12, open=1.
+        let deep = reader_repo::get_thread_page(&pool, ids[11], None, 5)
+            .await
+            .unwrap()
+            .expect("thread exists");
+        assert_eq!(deep.root_id, root);
+        assert_eq!((deep.total, deep.open, deep.start_index), (12, 1, 11));
+        assert!(deep.has_earlier);
+        assert!(deep.next_after.is_none());
+        assert_eq!(
+            deep.messages.iter().map(|m| m.id).collect::<Vec<_>>(),
+            ids[10..12]
+        );
+
+        // Walking forward from page 1 covers every message in order.
+        let p1 = reader_repo::get_thread_page(&pool, root, None, 5)
+            .await
+            .unwrap()
+            .unwrap();
+        let p2 = reader_repo::get_thread_page(&pool, root, p1.next_after, 5)
+            .await
+            .unwrap()
+            .unwrap();
+        let p3 = reader_repo::get_thread_page(&pool, root, p2.next_after, 5)
+            .await
+            .unwrap()
+            .unwrap();
+        let walked: Vec<Uuid> = p1
+            .messages
+            .iter()
+            .chain(&p2.messages)
+            .chain(&p3.messages)
+            .map(|m| m.id)
+            .collect();
+        assert_eq!(walked, ids);
+
+        // Search with a NUL byte must return 200 rather than a Postgres 500.
+        let app = app(&pool, Some(TOKEN), &a);
+        let resp = get(&app, "/search?q=paginated%00root", Some(TOKEN)).await;
+        assert_eq!(resp.status(), StatusCode::OK);
+
+        cleanup(&pool, &ids).await;
     }
 }

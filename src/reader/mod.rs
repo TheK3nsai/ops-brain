@@ -95,6 +95,9 @@ pub fn configure(
     };
     let token = clean(token);
     match token {
+        Some(t) if t.chars().any(char::is_control) => {
+            return Err("OPS_BRAIN_READER_TOKEN cannot contain control characters".to_string());
+        }
         Some(t) if t.len() < MIN_TOKEN_LEN => {
             return Err(format!(
                 "OPS_BRAIN_READER_TOKEN is too short ({} chars, min {MIN_TOKEN_LEN})",
@@ -183,14 +186,34 @@ fn loopback_host(headers: &HeaderMap) -> bool {
     let Some(host) = headers.get(header::HOST).and_then(|v| v.to_str().ok()) else {
         return false;
     };
-    let name = match host.strip_prefix('[') {
-        Some(rest) => rest.split(']').next().unwrap_or_default(),
-        None => host.split(':').next().unwrap_or_default(),
+    let (bracketed, name, port) = if let Some(rest) = host.strip_prefix('[') {
+        let Some((addr, after)) = rest.split_once(']') else {
+            return false;
+        };
+        match after {
+            "" => (true, addr, None),
+            _ => match after.strip_prefix(':') {
+                Some(p) => (true, addr, Some(p)),
+                None => return false,
+            },
+        }
+    } else if let Some((addr, p)) = host.split_once(':') {
+        (false, addr, Some(p))
+    } else {
+        (false, host, None)
     };
-    matches!(
-        name.to_ascii_lowercase().as_str(),
-        "localhost" | "127.0.0.1" | "::1"
-    )
+    if port.is_some_and(|p| p.parse::<u16>().is_err()) {
+        return false;
+    }
+    if bracketed {
+        name.parse::<std::net::Ipv6Addr>()
+            .is_ok_and(|ip| ip.is_loopback())
+    } else {
+        name.eq_ignore_ascii_case("localhost")
+            || name
+                .parse::<std::net::Ipv4Addr>()
+                .is_ok_and(|ip| ip.is_loopback())
+    }
 }
 
 /// The refusal for a request that may not read the bus, or `None` to serve it.
@@ -405,6 +428,11 @@ async fn open_page(state: &ReaderState) -> Page {
     Ok(page(views::open(&cx, &groups, &locks)))
 }
 
+fn parse_cursor(raw: Option<&str>) -> Option<Cursor> {
+    let (at, id) = raw?.split_once('_')?;
+    Some((at.parse().ok()?, id.parse().ok()?))
+}
+
 #[derive(Deserialize)]
 struct Before {
     before: Option<String>,
@@ -413,8 +441,18 @@ struct Before {
 impl Before {
     /// A cursor that does not parse reads as the first page.
     fn parse(&self) -> Option<Cursor> {
-        let (at, id) = self.before.as_deref()?.split_once('_')?;
-        Some((at.parse().ok()?, id.parse().ok()?))
+        parse_cursor(self.before.as_deref())
+    }
+}
+
+#[derive(Deserialize)]
+struct After {
+    after: Option<String>,
+}
+
+impl After {
+    fn parse(&self) -> Option<Cursor> {
+        parse_cursor(self.after.as_deref())
     }
 }
 
@@ -443,28 +481,30 @@ async fn threads_page(state: &ReaderState, before: Option<Cursor>) -> Page {
     Ok(page(views::threads(&chrome.ctx(state), &rows, older)))
 }
 
-async fn thread(State(state): State<ReaderState>, Path(id): Path<String>) -> Response {
-    respond(thread_page(&state, &id).await)
+async fn thread(
+    State(state): State<ReaderState>,
+    Path(id): Path<String>,
+    Query(q): Query<After>,
+) -> Response {
+    respond(thread_page(&state, &id, q.parse()).await)
 }
 
-async fn thread_page(state: &ReaderState, id: &str) -> Page {
+async fn thread_page(state: &ReaderState, id: &str, after: Option<Cursor>) -> Page {
     let chrome = Chrome::load(state).await?;
     let cx = chrome.ctx(state);
-    let mut messages = match Uuid::parse_str(id) {
-        Ok(id) => reader_repo::get_thread(&state.pool, id).await?,
-        Err(_) => Vec::new(),
+    let page_data = match Uuid::parse_str(id) {
+        Ok(id) => reader_repo::get_thread_page(&state.pool, id, after, THREAD_CAP).await?,
+        Err(_) => None,
     };
-    let cut = messages.len() > THREAD_CAP;
-    messages.truncate(THREAD_CAP);
-    if messages.is_empty() {
+    let Some(page_data) = page_data else {
         let body = views::notice(
             &cx,
             "No such handoff",
             "Nothing on the bus has that id. It may have been deleted.",
         );
         return Ok((StatusCode::NOT_FOUND, Html(body.into_string())).into_response());
-    }
-    Ok(page(views::thread(&cx, &messages, cut)))
+    };
+    Ok(page(views::thread(&cx, &page_data)))
 }
 
 async fn timeline(State(state): State<ReaderState>, Query(q): Query<Before>) -> Response {
@@ -495,14 +535,21 @@ struct SearchQuery {
 }
 
 async fn search(State(state): State<ReaderState>, Query(q): Query<SearchQuery>) -> Response {
-    let query: String =
-        q.q.as_deref()
-            .unwrap_or_default()
-            .trim()
-            .chars()
-            .take(MAX_QUERY_CHARS)
-            .collect();
+    let query: String = sanitize_search_query(q.q.as_deref());
     respond(search_page(&state, &query).await)
+}
+
+/// Strip NUL bytes (which PostgreSQL TEXT/tsquery rejects with 500) and cap
+/// length so the search bar fails softly instead of erroring on malformed input.
+fn sanitize_search_query(raw: Option<&str>) -> String {
+    raw.unwrap_or_default()
+        .chars()
+        .filter(|&c| c != '\0')
+        .collect::<String>()
+        .trim()
+        .chars()
+        .take(MAX_QUERY_CHARS)
+        .collect()
 }
 
 async fn search_page(state: &ReaderState, query: &str) -> Page {
@@ -587,6 +634,9 @@ mod tests {
         assert!(short.unwrap_err().contains("too short"));
         let reused = configure(Some("127.0.0.1:1"), Some(TOKEN), None, None, &[TOKEN]);
         assert!(reused.unwrap_err().contains("repeats another"));
+        let ctrl = format!("{TOKEN}\x07");
+        let with_ctrl = configure(Some("127.0.0.1:1"), Some(&ctrl), None, None, &[]);
+        assert!(with_ctrl.unwrap_err().contains("control characters"));
     }
 
     #[test]
@@ -639,6 +689,8 @@ mod tests {
             "localhost:3210",
             "LOCALHOST:3210",
             "127.0.0.1:3210",
+            "127.0.0.2:3210",
+            "[::1]",
             "[::1]:3210",
         ] {
             assert!(loopback_host(&headers(&[("host", ok)])), "{ok}");
@@ -648,12 +700,29 @@ mod tests {
             "evil.example:3210",
             "localhost.evil.example",
             "127.0.0.1.evil.example:3210",
+            "[::1]evil.example",
+            "[localhost]:3210",
+            "[127.0.0.1]:3210",
+            "localhost:abc",
+            "localhost:99999",
+            "localhost:",
             "[::2]:3210",
             "",
         ] {
             assert!(!loopback_host(&headers(&[("host", bad)])), "{bad}");
         }
         assert!(!loopback_host(&HeaderMap::new()));
+    }
+
+    #[test]
+    fn search_query_strips_nul_bytes_and_caps_length() {
+        assert_eq!(sanitize_search_query(Some("  foo\0bar  ")), "foobar");
+        assert_eq!(sanitize_search_query(Some("\0\0")), "");
+        let long = format!("{}\0{}", "a".repeat(250), "b".repeat(50));
+        assert_eq!(
+            sanitize_search_query(Some(&long)).chars().count(),
+            MAX_QUERY_CHARS
+        );
     }
 
     #[test]

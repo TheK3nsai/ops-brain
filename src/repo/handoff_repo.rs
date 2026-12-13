@@ -137,14 +137,15 @@ pub async fn create_reply_completing_parent(
 }
 
 /// Insert a machine-filed handoff (`origin = 'machine'`), idempotent on
-/// `(dedupe_key, recipient)` against OPEN rows: if a pending/accepted
-/// handoff to the same agent already holds the key, the insert collapses
-/// into a bump of that row's `repeat_count` + `updated_at` and returns it
-/// unchanged otherwise. The same key filed to a *different* agent inserts
-/// independently — dedupe scope is per recipient, not global.
+/// `(from_agent, dedupe_key, recipient)` against OPEN `action` rows: if a
+/// pending/accepted action handoff from the same producer to the same agent
+/// already holds the key, the insert collapses into a bump of that row's
+/// `repeat_count` + `updated_at` and returns it unchanged otherwise. A
+/// different producer or recipient inserts independently, and `notify` rows
+/// never suppress `action` filings.
 ///
 /// The ON CONFLICT clause must stay in sync with the partial unique index
-/// `idx_handoffs_dedupe_key_open` (see migration 20260717220000).
+/// `idx_handoffs_dedupe_key_open` (see migration 20261212000001).
 #[allow(clippy::too_many_arguments)]
 pub async fn create_machine_handoff(
     pool: &PgPool,
@@ -162,8 +163,8 @@ pub async fn create_machine_handoff(
         "INSERT INTO handoffs (id, from_agent, to_agent, priority, category, title, body,
                                context, origin, dedupe_key)
          VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 'machine', $9)
-         ON CONFLICT (dedupe_key, LOWER(to_agent))
-            WHERE dedupe_key IS NOT NULL AND status IN ('pending', 'accepted')
+         ON CONFLICT (LOWER(from_agent), dedupe_key, LOWER(to_agent))
+            WHERE dedupe_key IS NOT NULL AND category = 'action' AND status IN ('pending', 'accepted')
          DO UPDATE SET repeat_count = handoffs.repeat_count + 1,
                        updated_at = now()
          RETURNING *",

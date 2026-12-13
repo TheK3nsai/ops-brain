@@ -16,12 +16,11 @@ pub fn validate_token(token: &str, expected: &str) -> bool {
     if expected.is_empty() || token.len() != expected.len() {
         return false;
     }
-    token
-        .as_bytes()
-        .iter()
-        .zip(expected.as_bytes().iter())
-        .fold(0u8, |acc, (a, b)| acc | (a ^ b))
-        == 0
+    let mut diff = 0u8;
+    for (&a, &b) in token.as_bytes().iter().zip(expected.as_bytes().iter()) {
+        diff |= core::hint::black_box(a ^ b);
+    }
+    core::hint::black_box(diff) == 0
 }
 
 /// A scoped credential for non-interactive callers (monitors, cron sweeps,
@@ -83,6 +82,21 @@ pub const MACHINE_SCOPES: &[&str] = &["create", "read"];
 /// anything short enough to brute-force is a config error.
 pub(crate) const MIN_TOKEN_LEN: usize = 32;
 
+fn validate_bearer_secret(secret: &str, label: &str) -> Result<(), String> {
+    if secret.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return Err(format!(
+            "{label} cannot contain whitespace or control characters"
+        ));
+    }
+    if secret.len() < MIN_TOKEN_LEN {
+        return Err(format!(
+            "{label} is too short ({} chars, min {MIN_TOKEN_LEN})",
+            secret.len()
+        ));
+    }
+    Ok(())
+}
+
 /// Validate `OPS_BRAIN_AUTH_TOKEN`. Blank and missing both return `Ok(None)`
 /// so the caller decides between aborting and `--dev-no-auth`. Any non-blank
 /// value must meet `MIN_TOKEN_LEN`, matching agent, machine and reader tokens.
@@ -90,12 +104,7 @@ pub fn validate_main_token(raw: Option<&str>) -> Result<Option<String>, String> 
     let Some(trimmed) = raw.map(str::trim).filter(|t| !t.is_empty()) else {
         return Ok(None);
     };
-    if trimmed.len() < MIN_TOKEN_LEN {
-        return Err(format!(
-            "OPS_BRAIN_AUTH_TOKEN is too short ({} chars, min {MIN_TOKEN_LEN})",
-            trimmed.len()
-        ));
-    }
+    validate_bearer_secret(trimmed, "OPS_BRAIN_AUTH_TOKEN")?;
     Ok(Some(trimmed.to_string()))
 }
 
@@ -116,12 +125,7 @@ pub fn parse_machine_tokens(
         .map_err(|e| format!("OPS_BRAIN_MACHINE_TOKENS is not a valid JSON array: {e}"))?;
 
     for (i, t) in tokens.iter_mut().enumerate() {
-        if t.token.len() < MIN_TOKEN_LEN {
-            return Err(format!(
-                "machine token [{i}] is too short ({} chars, min {MIN_TOKEN_LEN})",
-                t.token.len()
-            ));
-        }
+        validate_bearer_secret(&t.token, &format!("machine token [{i}]"))?;
         if let Some(main) = main_token {
             if t.token == main {
                 return Err(format!(
@@ -256,12 +260,7 @@ pub fn parse_agent_tokens(
         .map_err(|e| format!("OPS_BRAIN_AGENT_TOKENS is not a valid JSON array: {e}"))?;
 
     for (i, t) in tokens.iter_mut().enumerate() {
-        if t.token.len() < MIN_TOKEN_LEN {
-            return Err(format!(
-                "agent token [{i}] is too short ({} chars, min {MIN_TOKEN_LEN})",
-                t.token.len()
-            ));
-        }
+        validate_bearer_secret(&t.token, &format!("agent token [{i}]"))?;
         if let Some(main) = main_token {
             if t.token == main {
                 return Err(format!(
@@ -772,6 +771,21 @@ mod tests {
             validate_main_token(Some(&format!("  {T}  "))).unwrap(),
             Some(T.to_string())
         );
+        assert!(validate_main_token(Some(&format!("{T} extra")))
+            .unwrap_err()
+            .contains("whitespace"));
+        let spaced_machine = format!("[{}]", entry(&format!("{T} ")));
+        assert!(parse_machine_tokens(Some(&spaced_machine), None)
+            .unwrap_err()
+            .contains("whitespace"));
+        let spaced_agent = format!("[{}]", agent_entry(&format!(" {A}")));
+        assert!(parse_agent_tokens(Some(&spaced_agent), None, &[])
+            .unwrap_err()
+            .contains("whitespace"));
+        let all_spaces = format!("[{}]", agent_entry(&" ".repeat(32)));
+        assert!(parse_agent_tokens(Some(&all_spaces), None, &[])
+            .unwrap_err()
+            .contains("whitespace"));
     }
 
     #[test]

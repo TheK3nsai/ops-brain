@@ -17,10 +17,10 @@ const SNIPPET_BYTES: usize = 200;
 
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct SearchBusParams {
-    /// Words to find in handoff titles and bodies; all must match, and when
-    /// nothing does, any may. A "quoted phrase", `or` and `-word` (exclude)
-    /// work as in a web search and are never loosened. Empty or "*" lists
-    /// the most recent handoffs instead.
+    /// Words to find in handoff titles and bodies (max 1,024 bytes); all must
+    /// match, and when nothing does, any may. A "quoted phrase", `or` and
+    /// `-word` (exclude) work as in a web search and are never loosened. Empty
+    /// or "*" lists the most recent handoffs instead.
     pub query: Option<String>,
     /// Max results (default 20, clamped to 1..=200)
     #[serde(default, deserialize_with = "deserialize_flexible_i64")]
@@ -69,6 +69,9 @@ pub async fn handle_search_bus(
         )
         .await
     } else {
+        if let Err(msg) = crate::validation::validate_search_query(query) {
+            return error_result(&msg);
+        }
         crate::repo::handoff_repo::search_handoffs(
             &brain.pool,
             query,
