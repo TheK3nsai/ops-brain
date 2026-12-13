@@ -9,6 +9,7 @@ pub const MAX_TITLE_BYTES: usize = 200;
 pub const MAX_BODY_BYTES: usize = 100_000;
 pub const MAX_CONTEXT_BYTES: usize = 8_192;
 pub const MAX_COMMIT_HASH_BYTES: usize = 128;
+pub const MAX_SEARCH_QUERY_BYTES: usize = 1_024;
 
 /// Validate an optional commit ref (typically a short or full git SHA).
 /// Blank values become `None` so callers never store empty strings. Rejects
@@ -44,10 +45,39 @@ pub fn validate_bounded_text(
     if value.trim().is_empty() {
         return Err(format!("{field_name} cannot be empty"));
     }
+    if value.contains('\0') {
+        return Err(format!("{field_name} cannot contain NUL bytes"));
+    }
     if value.len() > max_bytes {
         return Err(format!(
             "{field_name} too large ({} bytes, max {max_bytes})",
             value.len()
+        ));
+    }
+    Ok(())
+}
+
+fn json_contains_nul(value: &serde_json::Value) -> bool {
+    match value {
+        serde_json::Value::String(s) => s.contains('\0'),
+        serde_json::Value::Array(items) => items.iter().any(json_contains_nul),
+        serde_json::Value::Object(map) => map
+            .iter()
+            .any(|(k, v)| k.contains('\0') || json_contains_nul(v)),
+        _ => false,
+    }
+}
+
+/// Validate a non-empty full-text search query before passing it to PostgreSQL
+/// `websearch_to_tsquery`.
+pub fn validate_search_query(query: &str) -> Result<(), String> {
+    if query.contains('\0') {
+        return Err("query cannot contain NUL bytes".to_string());
+    }
+    if query.len() > MAX_SEARCH_QUERY_BYTES {
+        return Err(format!(
+            "query too large ({} bytes, max {MAX_SEARCH_QUERY_BYTES})",
+            query.len()
         ));
     }
     Ok(())
@@ -59,6 +89,9 @@ pub fn validate_bounded_text(
 pub fn validate_context(context: &serde_json::Value) -> Result<(), String> {
     if !context.is_object() {
         return Err("context must be a JSON object when present".to_string());
+    }
+    if json_contains_nul(context) {
+        return Err("context cannot contain NUL bytes".to_string());
     }
     let serialized_len = context.to_string().len();
     if serialized_len > MAX_CONTEXT_BYTES {
@@ -198,6 +231,9 @@ mod tests {
     fn bounded_text_rejects_blank_and_oversized_values() {
         assert!(validate_bounded_text("  ", "title", 10).is_err());
         assert!(validate_bounded_text("12345678901", "title", 10).is_err());
+        assert!(validate_bounded_text("bad\0text", "title", 10)
+            .unwrap_err()
+            .contains("NUL"));
         assert!(validate_bounded_text("valid", "title", 10).is_ok());
     }
 
@@ -229,8 +265,30 @@ mod tests {
         assert!(validate_context(&serde_json::json!(["not", "object"])).is_err());
         assert!(validate_context(&serde_json::json!({"key": "value"})).is_ok());
         assert!(
+            validate_context(&serde_json::json!({"nested": ["ok", "bad\0val"]}))
+                .unwrap_err()
+                .contains("NUL")
+        );
+        assert!(validate_context(&serde_json::json!({"bad\0key": "val"}))
+            .unwrap_err()
+            .contains("NUL"));
+        assert!(
             validate_context(&serde_json::json!({"body": "x".repeat(MAX_CONTEXT_BYTES)})).is_err()
         );
+    }
+
+    #[test]
+    fn search_query_rejects_nul_and_oversized_values() {
+        assert!(validate_search_query("backup status").is_ok());
+        assert!(validate_search_query("bad\0query")
+            .unwrap_err()
+            .contains("NUL"));
+        let max = "a".repeat(MAX_SEARCH_QUERY_BYTES);
+        assert!(validate_search_query(&max).is_ok());
+        let too_long = "a".repeat(MAX_SEARCH_QUERY_BYTES + 1);
+        assert!(validate_search_query(&too_long)
+            .unwrap_err()
+            .contains("too large"));
     }
 
     // validate_option

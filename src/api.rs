@@ -300,6 +300,13 @@ pub async fn create_handoff(
         .map_err(|e| bad_request(e).field("body"))?;
     if let Some(key) = req.dedupe_key.as_deref() {
         validate_dedupe_key(key).map_err(|e| bad_request(e).field("dedupe_key"))?;
+        if category != "action" {
+            return Err(bad_request(
+                "dedupe_key is only supported for category 'action' \
+                 (notify handoffs are never completed and cannot release a key)",
+            )
+            .field("dedupe_key"));
+        }
     }
 
     let warnings = match req.context.as_ref() {

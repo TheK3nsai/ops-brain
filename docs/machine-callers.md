@@ -139,10 +139,13 @@ a human will read it.
 
 `dedupe_key` is caller-chosen, per-*check* (not per-run): e.g.
 `example-host1-var-disk`, not `...-2026-07-17`. Uniqueness is enforced only
-against **open** handoffs (pending/accepted), and is scoped **per recipient**
-(`to_agent`, case-insensitive): the same key filed to two different agents
-files two independent handoffs — suppression only applies to repeat filings
-targeting the same agent. The lifecycle:
+against **open `action`** handoffs (pending/accepted), and is scoped **per
+producer and recipient** (`from_agent` and `to_agent`, both case-insensitive):
+the same key filed by two different producers or to two different agents files
+independent handoffs — suppression applies only to repeat filings from the same
+producer targeting the same agent. `dedupe_key` is rejected with `400` on
+`category: "notify"` because notify rows are never completed and would hold the
+key indefinitely. The lifecycle:
 
 1. Check fails → POST files a fresh handoff (201).
 2. Check fails again next run → POST suppresses into the open handoff,

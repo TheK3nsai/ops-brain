@@ -122,8 +122,8 @@ pub struct OAuthState {
     metadata_path: String,
     metadata_url: String,
     http: reqwest::Client,
-    cache: std::sync::RwLock<JwksCache>,
-    refresh_lock: Mutex<()>,
+    cache: Arc<std::sync::RwLock<JwksCache>>,
+    refresh_lock: Arc<Mutex<()>>,
     recent_unmapped: std::sync::Mutex<HashMap<Principal, Instant>>,
 }
 
@@ -283,8 +283,8 @@ impl OAuthState {
             metadata_path,
             metadata_url: metadata.to_string(),
             http,
-            cache: std::sync::RwLock::new(JwksCache::default()),
-            refresh_lock: Mutex::new(()),
+            cache: Arc::new(std::sync::RwLock::new(JwksCache::default())),
+            refresh_lock: Arc::new(Mutex::new(())),
             recent_unmapped: std::sync::Mutex::new(HashMap::new()),
         })
     }
@@ -459,7 +459,9 @@ impl OAuthState {
     }
 
     async fn key(&self, kid: &str, algorithm: Algorithm) -> Result<DecodingKey, OAuthError> {
-        self.key_with_fetch(kid, algorithm, || self.fetch_keys())
+        let http = self.http.clone();
+        let jwks_uri = self.config.jwks_uri.clone();
+        self.key_with_fetch(kid, algorithm, move || fetch_keys(http, jwks_uri))
             .await
     }
 
@@ -494,7 +496,8 @@ impl OAuthState {
     ) -> Result<DecodingKey, OAuthError>
     where
         F: FnOnce() -> Fut,
-        Fut: std::future::Future<Output = Result<Vec<VerificationKey>, OAuthError>>,
+        Fut:
+            std::future::Future<Output = Result<Vec<VerificationKey>, OAuthError>> + Send + 'static,
     {
         // Fast path: cached fresh keys verify without blocking on any in-flight
         // refresh triggered by an unknown kid.
@@ -504,7 +507,7 @@ impl OAuthState {
 
         // Coalesce concurrent refreshes behind a dedicated lock while keeping
         // the cache readable for already-cached keys during network I/O.
-        let _refresh = self.refresh_lock.lock().await;
+        let refresh_guard = self.refresh_lock.clone().lock_owned().await;
         let now = Instant::now();
         if let Some(key) = self.lookup_cached_key(kid, algorithm, now) {
             return Ok(key);
@@ -523,67 +526,76 @@ impl OAuthState {
             cache.last_attempt = Some(now);
         }
 
-        let keys = fetch().await?;
-        let mut cache = self
-            .cache
-            .write()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        cache.keys = keys;
-        cache.fetched_at = Some(Instant::now());
-        cache
-            .keys
-            .iter()
-            .find(|k| k.kid == kid && k.algorithm == algorithm)
-            .map(|k| k.key.clone())
+        // Complete the refresh in a detached task so a client disconnecting
+        // mid-fetch cannot abort the cache update after `last_attempt` was
+        // recorded — otherwise aborted bogus-kid probes could pin every OAuth
+        // caller inside `REFRESH_COOLDOWN` indefinitely.
+        let cache = self.cache.clone();
+        let fut = fetch();
+        let handle = tokio::spawn(async move {
+            let _refresh = refresh_guard;
+            let keys = fut.await?;
+            let mut cache = cache
+                .write()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            cache.keys = keys;
+            cache.fetched_at = Some(Instant::now());
+            Ok::<(), OAuthError>(())
+        });
+        handle.await.map_err(|_| OAuthError::InvalidToken)??;
+        self.lookup_cached_key(kid, algorithm, Instant::now())
             .ok_or(OAuthError::InvalidToken)
     }
+}
 
-    async fn fetch_keys(&self) -> Result<Vec<VerificationKey>, OAuthError> {
-        let mut response = match self.http.get(&self.config.jwks_uri).send().await {
-            Ok(resp) => resp,
-            Err(error) => {
-                tracing::warn!(error = ?error, "OAuth JWKS fetch failed");
-                return Err(OAuthError::InvalidToken);
-            }
-        };
-        if response.error_for_status_ref().is_err() {
-            tracing::warn!(
-                status = %response.status(),
-                "OAuth JWKS endpoint returned HTTP error"
-            );
+async fn fetch_keys(
+    http: reqwest::Client,
+    jwks_uri: String,
+) -> Result<Vec<VerificationKey>, OAuthError> {
+    let mut response = match http.get(&jwks_uri).send().await {
+        Ok(resp) => resp,
+        Err(error) => {
+            tracing::warn!(error = ?error, "OAuth JWKS fetch failed");
             return Err(OAuthError::InvalidToken);
         }
-        if response
-            .content_length()
-            .is_some_and(|size| size > MAX_JWKS_BYTES as u64)
-        {
+    };
+    if response.error_for_status_ref().is_err() {
+        tracing::warn!(
+            status = %response.status(),
+            "OAuth JWKS endpoint returned HTTP error"
+        );
+        return Err(OAuthError::InvalidToken);
+    }
+    if response
+        .content_length()
+        .is_some_and(|size| size > MAX_JWKS_BYTES as u64)
+    {
+        tracing::warn!(
+            max_bytes = MAX_JWKS_BYTES,
+            "OAuth JWKS response exceeded size limit"
+        );
+        return Err(OAuthError::InvalidToken);
+    }
+    let mut body = Vec::new();
+    while let Some(chunk) = match response.chunk().await {
+        Ok(chunk) => chunk,
+        Err(error) => {
+            tracing::warn!(error = ?error, "OAuth JWKS body read failed");
+            return Err(OAuthError::InvalidToken);
+        }
+    } {
+        if body.len() + chunk.len() > MAX_JWKS_BYTES {
             tracing::warn!(
                 max_bytes = MAX_JWKS_BYTES,
-                "OAuth JWKS response exceeded size limit"
+                "OAuth JWKS streamed response exceeded size limit"
             );
             return Err(OAuthError::InvalidToken);
         }
-        let mut body = Vec::new();
-        while let Some(chunk) = match response.chunk().await {
-            Ok(chunk) => chunk,
-            Err(error) => {
-                tracing::warn!(error = ?error, "OAuth JWKS body read failed");
-                return Err(OAuthError::InvalidToken);
-            }
-        } {
-            if body.len() + chunk.len() > MAX_JWKS_BYTES {
-                tracing::warn!(
-                    max_bytes = MAX_JWKS_BYTES,
-                    "OAuth JWKS streamed response exceeded size limit"
-                );
-                return Err(OAuthError::InvalidToken);
-            }
-            body.extend_from_slice(&chunk);
-        }
-        parse_keys(&body).inspect_err(|_| {
-            tracing::warn!("OAuth JWKS document failed validation");
-        })
+        body.extend_from_slice(&chunk);
     }
+    parse_keys(&body).inspect_err(|_| {
+        tracing::warn!("OAuth JWKS document failed validation");
+    })
 }
 
 /// Read `azp` from an already verified token for diagnostics only. It is not
@@ -1281,20 +1293,72 @@ mod tests {
         use std::sync::atomic::{AtomicUsize, Ordering};
         let state = state();
         state.cache.write().unwrap().last_attempt = Some(Instant::now() - REFRESH_COOLDOWN);
-        let calls = AtomicUsize::new(0);
-        let refresh = || async {
-            calls.fetch_add(1, Ordering::SeqCst);
-            tokio::task::yield_now().await;
-            parse_keys(FIXTURE.jwks.replace("test-key", "rotated-key").as_bytes())
+        let calls = Arc::new(AtomicUsize::new(0));
+        let make_refresh = || {
+            let calls = calls.clone();
+            move || async move {
+                calls.fetch_add(1, Ordering::SeqCst);
+                tokio::task::yield_now().await;
+                parse_keys(FIXTURE.jwks.replace("test-key", "rotated-key").as_bytes())
+            }
         };
         let (left, right) = tokio::join!(
-            state.key_with_fetch("rotated-key", Algorithm::ES256, refresh),
-            state.key_with_fetch("rotated-key", Algorithm::ES256, refresh)
+            state.key_with_fetch("rotated-key", Algorithm::ES256, make_refresh()),
+            state.key_with_fetch("rotated-key", Algorithm::ES256, make_refresh())
         );
         assert!(left.is_ok());
         assert!(right.is_ok());
         assert_eq!(calls.load(Ordering::SeqCst), 1);
         assert!(state.key("test-key", Algorithm::ES256).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn cancelled_refresh_still_completes_and_populates_cache() {
+        let state = Arc::new(state());
+        {
+            let mut cache = state.cache.write().unwrap();
+            cache.fetched_at = Some(Instant::now() - CACHE_TTL - Duration::from_secs(1));
+            cache.last_attempt = Some(Instant::now() - REFRESH_COOLDOWN);
+        }
+        let started = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+
+        let s1 = state.clone();
+        let started1 = started.clone();
+        let release1 = release.clone();
+        let aborted_probe = tokio::spawn(async move {
+            s1.key_with_fetch("bogus-kid", Algorithm::ES256, move || async move {
+                started1.notify_one();
+                release1.notified().await;
+                parse_keys(FIXTURE.jwks.as_bytes())
+            })
+            .await
+        });
+
+        // Wait until the unauthenticated probe has started the refresh, then
+        // drop its task as if the client disconnected mid-TLS-fetch.
+        started.notified().await;
+        aborted_probe.abort();
+        assert!(aborted_probe.await.unwrap_err().is_cancelled());
+
+        // A legitimate caller waiting for the expired key must coalesce onto
+        // the detached refresh rather than failing inside REFRESH_COOLDOWN.
+        let s2 = state.clone();
+        let legitimate = tokio::spawn(async move {
+            s2.key_with_fetch("test-key", Algorithm::ES256, || async {
+                panic!("detached refresh must populate the cache without a second fetch")
+            })
+            .await
+        });
+        tokio::task::yield_now().await;
+        release.notify_one();
+
+        let key = tokio::time::timeout(Duration::from_secs(2), legitimate)
+            .await
+            .expect("legitimate caller should not hang")
+            .unwrap();
+        assert!(key.is_ok());
+        assert!(state.validate(&signed(&claims())).await.is_ok());
     }
 
     #[tokio::test]

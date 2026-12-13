@@ -84,7 +84,14 @@ pub struct Config {
     pub reader_utc_offset: Option<String>,
 
     /// Run database migrations on startup
-    #[arg(long, env = "OPS_BRAIN_MIGRATE", default_value = "true")]
+    #[arg(
+        long,
+        env = "OPS_BRAIN_MIGRATE",
+        default_value_t = true,
+        default_missing_value = "true",
+        num_args = 0..=1,
+        action = clap::ArgAction::Set,
+    )]
     pub migrate: bool,
 }
 
@@ -166,5 +173,48 @@ mod tests {
                 "{name} should still be documented in --help"
             );
         }
+    }
+
+    fn parse_cli_only(args: &[&str]) -> Config {
+        use clap::{CommandFactory, FromArgMatches};
+        let matches = Config::command()
+            .mut_args(|a| a.env(None::<&str>))
+            .try_get_matches_from(args)
+            .unwrap();
+        Config::from_arg_matches(&matches).unwrap()
+    }
+
+    #[test]
+    fn migrate_flag_supports_false_on_cli() {
+        let default = parse_cli_only(&["ops-brain", "--database-url", "postgres://x"]);
+        assert!(default.migrate);
+
+        let bare = parse_cli_only(&["ops-brain", "--database-url", "postgres://x", "--migrate"]);
+        assert!(bare.migrate);
+
+        let eq_false = parse_cli_only(&[
+            "ops-brain",
+            "--database-url",
+            "postgres://x",
+            "--migrate=false",
+        ]);
+        assert!(!eq_false.migrate);
+
+        let space_false = parse_cli_only(&[
+            "ops-brain",
+            "--database-url",
+            "postgres://x",
+            "--migrate",
+            "false",
+        ]);
+        assert!(!space_false.migrate);
+
+        let eq_true = parse_cli_only(&[
+            "ops-brain",
+            "--database-url",
+            "postgres://x",
+            "--migrate=true",
+        ]);
+        assert!(eq_true.migrate);
     }
 }

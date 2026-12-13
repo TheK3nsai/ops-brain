@@ -9,11 +9,17 @@ use uuid::Uuid;
 use super::markdown;
 use crate::models::handoff::Handoff;
 use crate::repo::handoff_repo::OpenActionBrief;
-use crate::repo::reader_repo::{AgentLine, Cursor, HandoffLine, ThreadLine, THREAD_CAP};
+use crate::repo::reader_repo::{AgentLine, Cursor, HandoffLine, ThreadLine, ThreadPage};
 use crate::tools::briefings::{STUCK_ACCEPTED_DAYS, STUCK_PENDING_DAYS};
 
 /// Number of agent colour classes in `style.css` (`.c0` to `.c15`).
 const COLOURS: usize = 16;
+/// Page-wide HTML budget across all rendered handoff bodies in a single thread
+/// page so a thread full of max-sized bodies stays well inside a 128 MB container.
+const MAX_THREAD_RENDER_BYTES: usize = 2 * 1024 * 1024;
+/// Floor budget per message once the page-wide budget is exhausted so later
+/// messages still render a compact truncated notice rather than blank space.
+const MIN_MSG_RENDER_BYTES: usize = 256;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Nav {
@@ -437,32 +443,69 @@ fn participants(t: &ThreadLine) -> Vec<&str> {
     out
 }
 
-/// `cut` says the thread had more messages than `messages` holds.
-pub fn thread(cx: &Ctx, messages: &[Handoff], cut: bool) -> Markup {
-    let root = &messages[0];
-    let open = messages.iter().filter(|m| Line::from(*m).is_open()).count();
-    let last = &messages[messages.len() - 1];
+pub fn thread(cx: &Ctx, page: &ThreadPage) -> Markup {
+    let messages = &page.messages;
+    let end_index = page
+        .start_index
+        .saturating_add(messages.len())
+        .saturating_sub(1);
+    let paginated = page.has_earlier || page.next_after.is_some();
+    let earlier_href = page.has_earlier.then(|| match page.earlier_after {
+        Some(c) => format!("/thread/{}?after={}", page.root_id, cursor(c)),
+        None => format!("/thread/{}", page.root_id),
+    });
+    let next_href = page
+        .next_after
+        .map(|c| format!("/thread/{}?after={}", page.root_id, cursor(c)));
+    let mut remaining_budget = MAX_THREAD_RENDER_BYTES;
+    let rendered_bodies: Vec<String> = messages
+        .iter()
+        .map(|m| {
+            let budget = remaining_budget.clamp(MIN_MSG_RENDER_BYTES, markdown::MAX_RENDER_BYTES);
+            let html = markdown::render_bounded(&m.body, budget);
+            remaining_budget = remaining_budget.saturating_sub(html.len());
+            html
+        })
+        .collect();
     let body = html! {
         a.back href="/threads" { "← Threads" }
-        h1 { (root.title) }
+        h1 { (page.root_title) }
         p.lede {
-            (messages.len()) @if messages.len() == 1 { " message" } @else { " messages" }
-            " · " (cx.stamp(root.created_at))
-            @if messages.len() > 1 { " – " (cx.stamp(last.created_at)) }
+            (page.total) @if page.total == 1 { " message" } @else { " messages" }
+            " · " (cx.stamp(page.root_created_at))
+            @if page.total > 1 { " – " (cx.stamp(page.last_created_at)) }
             " · "
-            @if open > 0 { span.chip.pending { (open) " open" } } @else { "closed" }
+            @if page.open > 0 { span.chip.pending { (page.open) " open" } } @else { "closed" }
         }
-        @if cut {
-            p.warn { "This thread is longer than one page shows; the first " (THREAD_CAP) " messages follow." }
+        @if paginated {
+            p.warn {
+                "Showing messages " (page.start_index) "–" (end_index) " of " (page.total) "."
+            }
         }
         @for (i, m) in messages.iter().enumerate() {
-            (message(cx, m, i.checked_sub(1).map(|p| &messages[p]), messages))
+            (message(cx, m, &rendered_bodies[i], i.checked_sub(1).map(|p| &messages[p]), messages))
+        }
+        @if earlier_href.is_some() || next_href.is_some() {
+            div.row-meta {
+                @if let Some(href) = earlier_href {
+                    a.pager href=(href) { "← Earlier messages" }
+                }
+                @if let Some(href) = next_href {
+                    a.pager href=(href) { "Later messages →" }
+                }
+            }
         }
     };
-    layout(cx, &root.title, Nav::Threads, "", body)
+    layout(cx, &page.root_title, Nav::Threads, "", body)
 }
 
-fn message(cx: &Ctx, m: &Handoff, previous: Option<&Handoff>, all: &[Handoff]) -> Markup {
+fn message(
+    cx: &Ctx,
+    m: &Handoff,
+    rendered_body: &str,
+    previous: Option<&Handoff>,
+    all: &[Handoff],
+) -> Markup {
     let line = Line::from(m);
     // Say what a message answers only when it is not simply the one above it.
     let parent = m
@@ -487,7 +530,7 @@ fn message(cx: &Ctx, m: &Handoff, previous: Option<&Handoff>, all: &[Handoff]) -
                     "↳ in reply to " (p.from_agent) ", " (cx.stamp(p.created_at))
                 }
             }
-            div.body { (PreEscaped(markdown::render(&m.body))) }
+            div.body { (PreEscaped(rendered_body)) }
             @if let Some(json) = context {
                 details.ctx { summary { "context" } pre { (json) } }
             }
@@ -664,6 +707,66 @@ mod tests {
         .into_string();
         assert!(html.contains("Friday, Nov 20<span"));
         assert!(html.contains("Thursday, Nov 20, 2025<span"));
+    }
+
+    #[test]
+    fn thread_render_bounds_total_page_size_and_shows_true_counts() {
+        let cx = Ctx {
+            roster: &[],
+            operator: "Operator",
+            now: at("2026-11-26T12:00:00Z"),
+            offset: FixedOffset::east_opt(0).unwrap(),
+            waiting: 0,
+            open: 0,
+        };
+        let root_id = Uuid::now_v7();
+        let ts = at("2026-11-26T10:00:00Z");
+        let giant = "&".repeat(100_000);
+        let messages: Vec<Handoff> = (0..30)
+            .map(|i| Handoff {
+                id: if i == 0 { root_id } else { Uuid::now_v7() },
+                from_agent: "Claude-A".into(),
+                to_agent: Some("Claude-B".into()),
+                status: "completed".into(),
+                accepted_by: None,
+                priority: "normal".into(),
+                category: "action".into(),
+                title: format!("msg {i}"),
+                body: giant.clone(),
+                context: None,
+                in_reply_to: (i > 0).then_some(root_id),
+                commit_hash: None,
+                origin: "agent".into(),
+                dedupe_key: None,
+                repeat_count: 0,
+                created_at: ts,
+                updated_at: ts,
+            })
+            .collect();
+        let page = ThreadPage {
+            root_id,
+            root_title: "Long thread".into(),
+            root_created_at: ts,
+            last_created_at: ts,
+            total: 150,
+            open: 2,
+            start_index: 101,
+            messages,
+            has_earlier: true,
+            earlier_after: None,
+            next_after: Some((ts, root_id)),
+        };
+        let html = thread(&cx, &page).into_string();
+        assert!(
+            html.len() < MAX_THREAD_RENDER_BYTES + 256 * 1024,
+            "thread HTML grew to {} bytes",
+            html.len()
+        );
+        assert!(html.contains("150 messages"));
+        assert!(html.contains("2 open"));
+        assert!(html.contains("Showing messages 101–130 of 150."));
+        assert!(html.contains("← Earlier messages"));
+        assert!(html.contains("Later messages →"));
     }
 
     #[test]
