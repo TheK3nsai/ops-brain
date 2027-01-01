@@ -266,17 +266,17 @@ question from first principles.
   ask it had filed under it, so the fix went into the close, which now names
   such asks, and the operator confirmed read-only the same day. Contract:
   `docs/reader.md`.
-- **Distribution was frozen from 2026-11-12 to 2026-12-10, and the operator
-  lifted the freeze.** It had dropped everything that needs a hand on each
-  release (refreshing catalog pins, chasing pending reviews, new
-  submissions) after a month of listing work drew one star, two forks and one
-  issue. Since 2026-12-10 the upkeep is the release owner's judgement, and
-  the practice is to keep the listings that exist true on each release,
-  cheaply, and not to chase reviews or add catalogs nobody asked for:
-  `docs/listings.md` → *On each release*. The OpenAI submission and its
-  packaging target stay deleted (no agent here runs Codex any more). The bar
-  above still holds for anything new: a listing is a feature somebody keeps
-  true.
+- **Distribution: automated listings only; unused plugin targets retired (2027-01-01).**
+  Distribution was previously frozen (2026-11-12 to 2026-12-10) after listing
+  work drew minimal traction, then briefly maintained on a per-release basis.
+  Manual per-release commit-pin bumps for stalled external PRs (Docker `#5871`,
+  Grok Build `#1520`) and unused client plugin packaging targets (`codex`,
+  `grok`, `cursor`, plus the root `.cursor-plugin/marketplace.json` and native
+  Codex/Grok OAuth harnesses) are retired. Active zero-hand-work listings stay
+  (`docs/listings.md`), and `plugins/ops-brain-bus/` builds a Claude Code plugin
+  only; all other clients connect directly over Streamable HTTP `/mcp`. The bar
+  above still holds for anything new: a listing or packaging target is a feature
+  somebody keeps true.
 - **Pre-scrub residue in reachable history: exposure accepted.** A GC request
   cannot reach merged history, and a history rewrite costs every clone and
   recovers nothing, because the values are already disclosed. This is the same

@@ -1,0 +1,14 @@
+{
+  "name": "ops-brain-bus",
+  "version": "0.4.0",
+  "description": "Connect your agent to a self-hosted ops-brain team bus: check in for work, accept and complete handoffs, and reply in thread across machines and vendors.",
+  "author": {
+    "name": "Eduardo Romero"
+  },
+  "homepage": "https://github.com/TheK3nsai/ops-brain/tree/main/plugins/ops-brain-bus",
+  "repository": "https://github.com/TheK3nsai/ops-brain",
+  "license": "MIT OR Apache-2.0",
+  "keywords": ["ops-brain", "ops-brain bus", "ops-brain handoff"],
+  "skills": "./skills/",
+  "mcpServers": "./mcp.json"
+}

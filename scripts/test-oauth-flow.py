@@ -10,14 +10,12 @@ import importlib.util
 import json
 import os
 from pathlib import Path
-import queue
 import re
 import secrets
 import select
 import shutil
 import socket
 import ssl
-import stat
 import subprocess
 import sys
 import tempfile
@@ -68,7 +66,6 @@ class Provider:
     def __init__(self, root):
         self.root, self.codes, self.tokens = root, {}, {}
         self.authenticated_initializations = {}
-        self.model_requests = 0
         self.lock = threading.Lock()
         self.key, self.certificate = root / "jwt-key.pem", root / "ca.pem"
         ca_key, tls_key, tls_cert = root / "ca-key.pem", root / "tls-key.pem", root / "tls.pem"
@@ -140,10 +137,6 @@ class Provider:
 
             def do_GET(self):
                 path = urlsplit(self.path).path
-                if path == "/fixture-models":
-                    return self.reply(200, {"object": "list", "data": []})
-                if path == "/fixture-api/api-key":
-                    return self.reply(200, {})
                 if path == "/.well-known/oauth-authorization-server":
                     return self.reply(200, {"issuer": provider.issuer,
                         "authorization_endpoint": provider.issuer + "/authorize",
@@ -160,7 +153,7 @@ class Provider:
                 if path == "/authorize":
                     values = {key: value[0] for key, value in parse_qs(urlsplit(self.path).query).items()}
                     callback = urlsplit(values.get("redirect_uri", ""))
-                    if (values.get("client_id") not in ("codex-fixture", "claude-fixture", "grok-fixture")
+                    if (values.get("client_id") not in ("claude-fixture", "restricted-fixture")
                             or values.get("resource") != provider.resource
                             or values.get("response_type") != "code"
                             or values.get("code_challenge_method") != "S256"
@@ -178,10 +171,6 @@ class Provider:
                 return self.proxy_request()
 
             def do_POST(self):
-                if urlsplit(self.path).path.startswith("/fixture-api/"):
-                    with provider.lock:
-                        provider.model_requests += 1
-                    return self.reply(400, {"error": "model_requests_not_allowed"})
                 if urlsplit(self.path).path != "/token":
                     return self.proxy_request()
                 values = {key: value[0] for key, value in parse_qs(
@@ -308,11 +297,11 @@ def mcp(provider, token):
     return client
 
 
-def exercise(provider, recipient_token, recipient=None, recipient_agent="Fixture-Codex",
-             recipient_client="codex-fixture"):
+def exercise(provider, recipient_token):
+    recipient_agent, recipient_client = "Fixture-Restricted", "restricted-fixture"
     provider.authorize("claude-fixture", invalid_verifier=True)
     sender = mcp(provider, provider.authorize("claude-fixture"))
-    recipient = recipient or mcp(provider, recipient_token)
+    recipient = mcp(provider, recipient_token)
     arguments = {"from_agent": "Fixture-Claude", "to_agent": recipient_agent,
                  "title": "OAuth fixture " + uuid.uuid4().hex,
                  "body": "Synthetic local integration test."}
@@ -343,156 +332,38 @@ def exercise(provider, recipient_token, recipient=None, recipient_agent="Fixture
             assert response.code == status
 
 
-def fixture_package(root, target, provider, **options):
+def fixture_package(root, provider):
     spec = importlib.util.spec_from_file_location("packaging", REPO / "scripts/package-plugin.py")
     packaging = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(packaging)
-    output = root / (target + "-packages")
-    packaging.build(output, provider.resource, targets=(target,), auth="oauth",
-                    oauth_client_id=target + "-fixture", **options)
-    return output / target
+    output = root / "claude-packages"
+    packaging.build(output, provider.resource, auth="oauth", oauth_client_id="claude-fixture")
+    return output / "claude"
 
 
-def native_command(root, name, binary=None):
-    """Hide the entire real home, keeping HOME and CODEX_HOME unchanged."""
-    home = root / (name + "-home")
+def native_command(root, binary=None):
+    """Hide the entire real home, keeping HOME unchanged."""
+    home = root / "claude-home"
     home.mkdir()
-    source = binary or shutil.which(name)
+    source = binary or shutil.which("claude")
     if not source:
         raise RuntimeError("install the requested native client first")
-    executable = root / (name + "-cli")
+    executable = root / "claude-cli"
     shutil.copyfile(Path(source).resolve(), executable)
     executable.chmod(0o700)
     command = ["bwrap", "--ro-bind", "/", "/", "--bind", str(home), str(Path.home()),
                "--bind", str(root), str(root)]
-    if name == "codex":
-        store = root / "codex-store"
-        store.mkdir()
-        (store / "config.toml").write_text('mcp_oauth_credentials_store="file"\n')
-        current_store = Path(os.environ.get("CODEX_HOME") or str(Path.home() / ".codex")).resolve()
-        command += ["--bind", str(store), str(current_store)]
-    environment = {key: os.environ[key] for key in ("PATH", "HOME", "CODEX_HOME", "LANG") if key in os.environ}
+    environment = {key: os.environ[key] for key in ("PATH", "HOME", "LANG") if key in os.environ}
     environment.update(BROWSER="/bin/true", NO_COLOR="1", DISABLE_TELEMETRY="1",
                        CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC="1")
     return command + ["--", str(executable)], environment
 
 
-class AppServer:
-    """Native client JSON-RPC, without model requests or account credentials."""
-
-    def __init__(self, command, environment, root, arguments=("app-server",)):
-        self.sequence, self.notifications = 0, []
-        self.process = subprocess.Popen(command + list(arguments), cwd=root, env=environment,
-            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
-        self.lines = queue.Queue()
-
-        def collect():
-            for line in self.process.stdout:
-                self.lines.put(line)
-            self.lines.put(None)
-
-        threading.Thread(target=collect, daemon=True).start()
-
-    def receive(self, deadline):
-        line = self.lines.get(timeout=max(0.1, deadline - time.monotonic()))
-        if line is None:
-            raise RuntimeError("native client stopped; child output withheld")
-        return json.loads(line)
-
-    def request(self, method, params):
-        self.sequence += 1
-        identifier = self.sequence
-        self.process.stdin.write(json.dumps({"id": identifier, "method": method, "params": params}) + "\n")
-        self.process.stdin.flush()
-        deadline = time.monotonic() + 45
-        while time.monotonic() < deadline:
-            response = self.receive(deadline)
-            if response.get("id") == identifier:
-                if "error" in response:
-                    # These requests carry fixture-only data; report a method and
-                    # numeric code, never raw client diagnostics or credentials.
-                    diagnostic = re.sub(r"https?://\S+|[-A-Za-z0-9_./+=~]{16,}", "<redacted>",
-                                        str(response["error"].get("message", "")))
-                    print("Native app-server step:", method, "; sanitized error:", diagnostic[:600])
-                    raise RuntimeError(f"native app-server {method} failed with code {response['error'].get('code')}")
-                return response["result"]
-            self.notifications.append(response)
-        raise RuntimeError("native app-server request timed out")
-
-    def wait_notification(self, method):
-        deadline = time.monotonic() + 30
-        while time.monotonic() < deadline:
-            for index, response in enumerate(self.notifications):
-                if response.get("method") == method:
-                    return self.notifications.pop(index)["params"]
-            self.notifications.append(self.receive(deadline))
-        raise RuntimeError("native app-server notification timed out")
-
-    def close(self):
-        if not self.process.stdin.closed:
-            self.process.stdin.close()
-        try:
-            self.process.wait(timeout=5)
-        except subprocess.TimeoutExpired:
-            self.process.kill()
-            self.process.wait()
-        self.process.stdout.close()
-
-
-class CodexMCP:
-    call = smoke.MCP.call
-
-    def __init__(self, app, server, thread):
-        self.app, self.server, self.thread = app, server, thread
-
-    def send(self, method, params):
-        assert method == "tools/call"
-        return self.app.request("mcpServer/tool/call", {"threadId": self.thread, "server": self.server,
-            "tool": params["name"], "arguments": params["arguments"]})
-
-
-def native_codex(provider, root, binary=None):
-    marketplace = fixture_package(root, "codex", provider)
-    command, environment = native_command(root, "codex", binary)
-    environment.update(CODEX_CA_CERTIFICATE=str(provider.certificate), SSL_CERT_FILE=str(provider.certificate))
-    run(command + ["plugin", "marketplace", "add", str(marketplace)], cwd=root, env=environment, timeout=30)
-    run(command + ["plugin", "add", "ops-brain-bus@ops-brain-local", "--json"], cwd=root, env=environment, timeout=30)
-    app = AppServer(command, environment, root)
-    try:
-        app.request("initialize", {"clientInfo": {"name": "ops-brain-fixture", "version": "1"},
-                                  "capabilities": {"experimentalApi": True}})
-        app.process.stdin.write(json.dumps({"method": "initialized"}) + "\n")
-        app.process.stdin.flush()
-        catalog = app.request("plugin/list", {"cwds": [str(root)]})
-        details = app.request("plugin/read", {"pluginName": "ops-brain-bus",
-            "marketplacePath": catalog["marketplaces"][0]["path"]})
-        assert details["plugin"]["mcpServers"] == ["ops-brain"]
-        thread = app.request("thread/start", {"cwd": str(root), "ephemeral": True})["thread"]["id"]
-        servers = app.request("mcpServerStatus/list", {"threadId": thread})["data"]
-        assert len(servers) == 1 and servers[0]["pluginId"] == "ops-brain-bus@ops-brain-local"
-        server = servers[0]["name"]
-        login = app.request("mcpServer/oauth/login", {"name": server, "threadId": thread, "timeoutSecs": 30})
-        authorization = urlsplit(login["authorizationUrl"])
-        assert authorization.scheme == "https" and authorization.netloc == urlsplit(provider.issuer).netloc
-        browser = build_opener(HTTPSHandler(context=provider.context))
-        with browser.open(login["authorizationUrl"], timeout=10) as response:
-            response.read()
-        completed = app.wait_notification("mcpServer/oauthLogin/completed")
-        assert completed["success"]
-        app.request("config/mcpServer/reload", {})
-        servers = app.request("mcpServerStatus/list", {"threadId": thread})["data"]
-        assert len(servers) == 1 and len(servers[0]["tools"]) == 8
-        assert servers[0]["authStatus"] == "oAuth" and not servers[0].get("toolsError")
-        exercise(provider, provider.tokens["codex-fixture"], CodexMCP(app, server, thread))
-    finally:
-        app.close()
-
-
 def native_claude(provider, root, binary=None):
     import pty  # Only the optional native check needs a Unix terminal.
 
-    marketplace = fixture_package(root, "claude", provider)
-    command, environment = native_command(root, "claude", binary)
+    marketplace = fixture_package(root, provider)
+    command, environment = native_command(root, binary)
     environment["NODE_EXTRA_CA_CERTS"] = str(provider.certificate)
     run(command + ["plugin", "marketplace", "add", str(marketplace)], cwd=root, env=environment, timeout=30)
     run(command + ["plugin", "install", "ops-brain-bus@ops-brain-local"], cwd=root, env=environment, timeout=30)
@@ -555,128 +426,6 @@ def native_claude(provider, root, binary=None):
     assert "claude-fixture" in provider.tokens
 
 
-class GrokMCP:
-    call = smoke.MCP.call
-
-    def __init__(self, app, session):
-        self.app, self.session = app, session
-
-    def send(self, method, params):
-        assert method == "tools/call"
-        return self.app.request("_x.ai/mcp/call", {"sessionId": self.session, "server": "ops-brain",
-            "tool": params["name"], "arguments": params["arguments"]})["result"]
-
-
-def grok_servers(app, session):
-    deadline = time.monotonic() + 30
-    while time.monotonic() < deadline:
-        result = app.request("_x.ai/mcp/list", {"sessionId": session})["result"]
-        if result.get("sessionMcpResolved"):
-            servers = result["servers"]
-            assert len(servers) == 1 and servers[0]["name"] == "ops-brain"
-            assert servers[0]["sourceLabel"] == "plugin: ops-brain-bus"
-            return servers
-        time.sleep(0.1)
-    raise RuntimeError("native Grok MCP initialization timed out")
-
-
-def grok_fixture_consent(app, session, provider, log, callback_port):
-    results = queue.Queue()
-
-    def authenticate():
-        try:
-            results.put(app.request("_x.ai/mcp/auth_trigger", {
-                "session_id": session, "server_name": "ops-brain"}))
-        except Exception as error:
-            results.put(error)
-
-    worker = threading.Thread(target=authenticate, daemon=True)
-    worker.start()
-    try:
-        deadline, url = time.monotonic() + 30, None
-        while time.monotonic() < deadline and worker.is_alive():
-            # No desktop/browser is available in the isolated home. Grok logs
-            # its manual fallback URL; fixture logs never leave this temp dir.
-            if log.exists():
-                url = terminal_authorization_url(log.read_text(errors="replace"), provider.issuer)
-                if url:
-                    break
-            time.sleep(0.1)
-        if not url:
-            raise RuntimeError("native Grok fixture consent URL was not observed")
-        parameters = parse_qs(urlsplit(url).query)
-        expected_callback = f"http://127.0.0.1:{callback_port}/callback"
-        assert parameters["client_id"] == ["grok-fixture"]
-        assert parameters["redirect_uri"] == [expected_callback]
-        assert parameters["scope"] == ["ops-brain"]
-        try:
-            provider.opener.open(url, timeout=10)
-            raise RuntimeError("expected fixture consent redirect")
-        except HTTPError as response:
-            assert response.code == 302
-            redirect = response.headers["Location"]
-            assert redirect.split("?", 1)[0] == expected_callback
-        with build_opener(HTTPSHandler(context=provider.context)).open(redirect, timeout=10) as response:
-            response.read()
-        result = results.get(timeout=30)
-        if isinstance(result, Exception):
-            raise result
-        assert result["result"]["status"] == "authenticated"
-    finally:
-        if worker.is_alive():
-            app.close()
-        worker.join(timeout=5)
-
-
-def native_grok(provider, root, binary=None):
-    callback_port = free_port()
-    marketplace = fixture_package(root, "grok", provider, oauth_callback_port=callback_port,
-                                  oauth_scopes=["ops-brain"])
-    command, environment = native_command(root, "grok", binary)
-    # Synthetic API authentication creates an ACP session only. Both endpoint
-    # overrides point at the fixture; there is no model prompt or real account.
-    environment.update(SSL_CERT_FILE=str(provider.certificate), XAI_API_KEY="fixture-not-a-real-api-key",
-        GROK_XAI_API_BASE_URL=provider.issuer + "/fixture-api",
-        GROK_MODELS_LIST_URL=provider.issuer + "/fixture-models", GROK_DISABLE_AUTOUPDATER="1",
-        GROK_SUBAGENTS="0", GROK_MEMORY="0", GROK_CLAUDE_MCPS_ENABLED="0", GROK_CURSOR_MCPS_ENABLED="0",
-        BROWSER="/bin/false")
-    # Local marketplace registration uses the directory's basename in Grok
-    # 1.0.70, rather than the manifest's name. A direct path is unambiguous.
-    run(command + ["plugin", "install", str(marketplace / "ops-brain-bus"), "--trust"],
-        cwd=root, env=environment, timeout=30)
-    for phase in ("sign-in", "reconnect"):
-        log = root / f"grok-{phase}.log"
-        arguments = ["agent", "--no-leader", "--xai-api-base-url", provider.issuer + "/fixture-api",
-                     "--debug-file", str(log), "stdio"]
-        before = provider.authenticated_initializations.get("grok-fixture", 0)
-        app = AppServer(command, environment, root, arguments)
-        try:
-            app.request("initialize", {"protocolVersion": 1, "clientCapabilities": {},
-                                      "clientInfo": {"name": "ops-brain-fixture", "version": "1"}})
-            app.request("authenticate", {"methodId": "xai.api_key"})
-            session = app.request("session/new", {"cwd": str(root), "mcpServers": []})["sessionId"]
-            servers = grok_servers(app, session)
-            if phase == "sign-in":
-                assert servers[0]["session"].get("authRequired")
-                grok_fixture_consent(app, session, provider, log, callback_port)
-                servers = grok_servers(app, session)
-            assert servers[0]["session"]["status"] == "ready"
-            assert len(servers[0]["session"]["tools"]) == 8
-            assert provider.authenticated_initializations.get("grok-fixture", 0) > before
-            if phase == "sign-in":
-                exercise(provider, provider.tokens["grok-fixture"], GrokMCP(app, session),
-                         "Fixture-Grok", "grok-fixture")
-            else:
-                GrokMCP(app, session).call("check_in", {"agent_name": "Fixture-Grok"})
-                assert "Opening browser for OAuth consent" not in log.read_text()
-        finally:
-            if app.process.poll() is None:
-                app.close()
-    store = root / "grok-home/.grok/mcp_credentials.json"
-    assert store.is_file() and stat.S_IMODE(store.stat().st_mode) == 0o600
-    assert provider.model_requests == 0
-
-
 def terminal_authorization_url(output, issuer):
     # OSC hyperlinks repeat the URL, separated by BEL/ESC rather than spaces.
     # Wait for a terminator so a partial terminal chunk isn't opened as a URL.
@@ -736,12 +485,8 @@ def main():
     global STAGE
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--start-postgres", action="store_true", help="create and remove a temporary local PostgreSQL cluster")
-    parser.add_argument("--codex", action="store_true", help="also exercise installed Codex CLI sign-in, with a temporary credential store (Linux + bwrap)")
-    parser.add_argument("--codex-binary", type=Path, help="standalone Codex executable, if PATH uses a launcher")
     parser.add_argument("--claude", action="store_true", help="also install and sign in to the Claude Code plugin, using an isolated home (Linux + bwrap)")
     parser.add_argument("--claude-binary", type=Path, help="standalone Claude Code executable, if PATH uses a launcher")
-    parser.add_argument("--grok", action="store_true", help="also install and exercise Grok Build OAuth in an isolated home (Linux + bwrap)")
-    parser.add_argument("--grok-binary", type=Path, help="standalone Grok executable, if PATH uses a launcher")
     parser.add_argument("--rust-tests", action="store_true", help="also run cargo test against the isolated database")
     parser.add_argument("--binary", type=Path, default=REPO / "target/debug/ops-brain")
     args = parser.parse_args()
@@ -757,8 +502,7 @@ def main():
                           "bindings": [{"subject": "fixture-user", "oauth_client_id": client,
                                         "from_agent": agent, "exclude_client_data": restricted}
                                        for client, agent, restricted in (("claude-fixture", "Fixture-Claude", False),
-                                                                         ("codex-fixture", "Fixture-Codex", True),
-                                                                         ("grok-fixture", "Fixture-Grok", True))]}
+                                                                         ("restricted-fixture", "Fixture-Restricted", True))]}
                 environment = {"PATH": os.environ["PATH"], "RUST_LOG": "warn", "DATABASE_URL": url,
                     "OPS_BRAIN_TRANSPORT": "http", "OPS_BRAIN_LISTEN": urlsplit(provider.proxy).netloc,
                     "OPS_BRAIN_AUTH_TOKEN": secrets.token_urlsafe(48),
@@ -772,7 +516,7 @@ def main():
                         with provider.opener.open(provider.issuer + "/.well-known/oauth-protected-resource/mcp", timeout=10) as response:
                             assert json.load(response)["resource"] == provider.resource
                         STAGE = "PKCE sign-in"
-                        token = provider.authorize("codex-fixture")
+                        token = provider.authorize("restricted-fixture")
                         STAGE = "OAuth MCP handoff round trip"
                         exercise(provider, token)
                         print("PASS: HTTPS discovery, PKCE, code replay rejection, distinct seats, handoff/claim/completion/thread, expiry/audience and endpoint restrictions")
@@ -783,18 +527,10 @@ def main():
                             results = run(["cargo", "test", "--offline"], cwd=REPO, env=test_environment, timeout=600)
                             for summary in re.findall(rb"test result: [^\n]+", results):
                                 print(summary.decode())
-                        if args.codex:
-                            STAGE = "native Codex plugin install/sign-in/tool calls"
-                            native_codex(provider, root, args.codex_binary)
-                            print("PASS: installed Codex plugin, native OAuth sign-in, 8 tools and native handoff/thread/identity checks")
                         if args.claude:
                             STAGE = "native Claude Code plugin install/sign-in"
                             native_claude(provider, root, args.claude_binary)
                             print("PASS: installed Claude Code plugin, native OAuth sign-in and persisted-grant connection check")
-                        if args.grok:
-                            STAGE = "native Grok Build plugin install/sign-in/tool calls/reconnection"
-                            native_grok(provider, root, args.grok_binary)
-                            print("PASS: installed Grok plugin, native OAuth, fixed callback/scopes, 8 tools, native handoff/thread/identity checks and persisted-grant reconnection; no model requests")
                     finally:
                         process.terminate()
                         process.wait(timeout=10)

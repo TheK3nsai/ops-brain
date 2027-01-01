@@ -109,35 +109,26 @@ cannot create identity boundaries. OAuth bindings use fixed slugs, not families.
 
 ## Plugin packages
 
-Build packages for sign-in instead of fixed-token configuration:
+Build the Claude Code plugin for sign-in instead of fixed-token configuration:
 
 ```bash
 python3 scripts/package-plugin.py --auth oauth \
   --url https://bus.example.com/mcp --output /tmp/ops-brain-oauth-plugins
 ```
 
-This omits fixed-token headers, token environment variables and Cursor token
-inputs. Clients discover the authorization flow from the resource's challenge.
-Public listings still need platform review, publisher verification and a
-reachable provider. Current OpenAI hosts also check the authorization response
-issuer when the provider advertises RFC 9207 support.
+This omits fixed-token headers so Claude Code discovers the authorization flow
+from the resource's challenge. Public listings still need platform review,
+publisher verification and a reachable provider.
 
-For pre-registered public PKCE clients, add `--target claude`, `--target codex` or `--target grok`
-and `--oauth-client-id your-public-client-id`. Build one client at a time;
-the ID is public, and the builder never accepts a client secret. Register the
-host's actual redirect URI with your provider. Codex local packages include
-its native `oauth.client_id` setting; Claude uses `oauth.clientId`.
-Grok also uses `oauth.clientId`. Add `--oauth-scope ops-brain` for the scope
-required by this API; repeat the option when requesting additional scopes.
-For providers requiring an exact loopback redirect, add
-`--oauth-callback-port 47832` and register
-`http://127.0.0.1:47832/callback`. The callback-port and scope options are
-Grok-specific. See the [package commands](../plugins/ops-brain-bus/README.md#build-for-your-client).
+For a pre-registered public PKCE client, add `--oauth-client-id your-public-client-id`.
+The ID is public, and the builder never accepts a client secret; register
+Claude Code's actual redirect URI with your provider. Claude Code uses
+`oauth.clientId`. See the [package commands](../plugins/ops-brain-bus/README.md#build-for-claude-code).
 
 ## Validation status
 
 Packaging checks passed Claude Code 2.1.312's strict directory/marketplace
-validators and Grok 1.0.70's plugin validator on 2026-10-29.
+validators on 2026-10-29.
 
 Unit fixtures exercise verification, key rotation/failure, discovery,
 existing static authentication and identity/visibility propagation through
@@ -160,47 +151,29 @@ deployment's `DATABASE_URL` or reads its `.env`. It creates completed synthetic
 handoffs in the selected test database. Temporary cluster mode removes that
 cluster on exit.
 
-On Linux, test native installed plugins without model requests:
+On Linux, test the installed Claude Code plugin without model requests:
 
 ```bash
-python3 scripts/test-oauth-flow.py --start-postgres --codex --claude --grok
+python3 scripts/test-oauth-flow.py --start-postgres --claude
 ```
 
-This requires `bwrap` and the selected installed CLIs. Each flag can run
-independently; `--codex-binary`, `--claude-binary` and `--grok-binary` select standalone
-executables when PATH uses launchers. A mount namespace hides the real home
-and gives each child a temporary home at its normal path. `HOME` and
-`CODEX_HOME` keep their original values. Configuration, credentials and
-certificate trust changes stay inside the fixture and are removed on exit.
+This requires `bwrap` and the installed `claude` CLI; `--claude-binary` selects
+a standalone executable when PATH uses a launcher. A mount namespace hides the
+real home and gives the child a temporary home at its normal path while keeping
+`HOME` unchanged. Configuration, credentials and certificate trust changes stay
+inside the fixture and are removed on exit.
 
-Verified with Codex 0.165.0, Claude Code 2.1.312 and Grok Build 1.0.70 on 2026-10-29
-(against v6.x's 13-tool surface; the fixture now asserts the current 8-tool surface):
-
-- Claude and Codex install the generated plugin from its local marketplace and
-  complete native OAuth sign-in against the HTTPS fixture.
-- Codex's app-server runtime discovers all 13 tools and runs handoff acceptance,
-  completion and a threaded reply, including identity and visibility refusals.
-- Claude Code's headless sign-in completes in a temporary terminal, and a
-  separate `mcp list` process reconnects with the persisted grant.
-- Grok installs the generated plugin by its local path. Its ACP runtime
-  completes native OAuth with the configured scope and fixed callback,
-  discovers 13 tools, and runs handoff acceptance, completion, a threaded
-  reply and identity/visibility refusals. A fresh process reconnects with
-  the saved grant. Its synthetic API configuration points at the fixture,
-  and no model requests are made.
-
-Real Auth0 verification on 2026-10-29 passed with RFC 9068 access tokens and
-installed Codex 0.165.0 and Grok Build 1.0.70 plugins in their regular profiles.
-Both discovered 13 tools and reconnected in fresh processes with saved grants,
-using separate public clients bound to their own seats. Native Codex exercised
-handoff/thread operations; native Grok checked reads and identity refusal.
-A model-selected Codex-to-Grok handoff passed retrieval, acceptance, a threaded
-reply and completion, and the sender retrieved the reply through its OAuth
-plugin. Grok used only the four MCP operations needed for that acknowledgement.
+Verified with Claude Code 2.1.312 on 2026-10-29 (and updated for MCP
+`2026-07-28` `server/discover` handshakes in v8.3.0): Claude Code installs the
+generated plugin from its local marketplace, completes headless OAuth sign-in
+in a temporary terminal, and reconnects with the persisted grant in a separate
+`mcp list` process. Historical Codex 0.165.0 and Grok Build 1.0.70 plugin
+harnesses also passed fixture and real Auth0 verification on 2026-10-29 before
+those unused packaging targets were retired on 2027-01-01.
 
 Add `--rust-tests` to run the Rust suite against the same isolated database.
 
-Real-provider Claude Code, Cursor sign-in and public directory
-approval remain unverified (Claude web/apps custom connector OAuth is verified
-in production). Operator provider setup remains necessary for
-each new seat outside the fixture. No new scheduling or delivery path is added.
+Real-provider Claude Code plugin sign-in and public directory approval remain
+unverified (Claude web/apps custom connector OAuth is verified in production).
+Operator provider setup remains necessary for each new seat outside the
+fixture. No new scheduling or delivery path is added.

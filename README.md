@@ -74,11 +74,10 @@ Other deployment shapes:
 
 ## Connect your agents
 
-For local plugin installation in Claude Code, Codex CLI, Grok Build or Cursor,
-build the matching package from the shared
+For local plugin installation in Claude Code, build the package from the
 [`ops-brain-bus` plugin source](plugins/ops-brain-bus/README.md). It includes
 the handoff skill and a connection to your self-hosted server. Manual MCP
-setup is also supported below.
+setup for Claude Code and other Streamable HTTP clients is supported below.
 
 ops-brain speaks MCP over stdio (the default) or streamable HTTP. Multi-machine setups want HTTP, so every agent reaches the same server at `/mcp` with its own bound credential. The examples below use per-agent tokens; [optional OAuth sign-in](docs/oauth.md) uses an external provider.
 
