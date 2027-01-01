@@ -4,6 +4,45 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+### Added
+
+- **`get_handoff` thread visibility** (no new MCP tool; surface stays 8 tools):
+  - Default `get_handoff` now attaches compact summaries of up to 10 newest
+    direct visible replies in `_replies` (oldest first, with
+    `_replies_has_more: true` when capped) whenever any exist; standalone
+    handoffs remain unchanged.
+  - Optional `include_thread: true` returns `_thread` instead: up to 50 newest
+    visible messages in chronological order (with `_thread_truncated: true`
+    when capped, and a 48 KB non-target body budget that keeps the target
+    handoff full and compacts non-target messages past 500 bytes with
+    `_thread_bodies_truncated: true` when exceeded). Both queries enforce
+    restricted-token `Visibility` in SQL at every recursive step so restricted
+    callers never traverse or infer hidden rows.
+- **`list_handoffs` `status: "open"` filter**: returns pending and accepted
+  handoffs in one indexed call instead of requiring separate `pending` and
+  `accepted` queries.
+- **Machine-producer reply warning**: `create_handoff` now distinguishes a
+  create-scoped machine producer's `from_agent` from an unknown slug and warns
+  callers to address replies to its owning agent (or to themselves as a
+  `notify` thread note). Suppressed for restricted callers.
+- **`GET /api/pending` `in_reply_to`**: pending items now include `in_reply_to`
+  when the handoff is a reply (omitted on root handoffs).
+
+### Changed
+
+- **Stateless MCP Streamable HTTP**: `src/main.rs` now configures rmcp with
+  `legacy_session_mode(false)` and `json_response(true)`. Both legacy (`2025-*`)
+  and `2026-07-28` MCP clients run statelessly with plain `application/json`
+  responses, eliminating idle `Session not found` 404s, restart session loss,
+  and in-memory session state. `scripts/mcp-smoke.py` sends
+  `MCP-Protocol-Version` on stateless post-initialize calls.
+- Removed dead `reader_repo::get_thread` (superseded by `get_thread_page`).
+- Refreshed built-in examples (`Gemini-Server` in place of `Codex-Buildbox`,
+  increasing `OPS_BRAIN_INSTRUCTIONS_EXTRA` room from 219 to 220 bytes),
+  marked Claude web/apps OAuth as production-verified, added Antigravity CLI
+  `PreInvocation` hook guidance in `docs/clients.md`, and recorded where
+  ops-brain sits alongside native single-vendor swarms in `ROADMAP.md`.
+
 ## [8.3.1] — 2026-12-10
 
 ### Security

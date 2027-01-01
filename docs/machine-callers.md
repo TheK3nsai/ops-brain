@@ -233,6 +233,8 @@ agents use those.
 
 Items are deliberately body-free so a short-interval poll stays a few hundred
 bytes; the woken agent fetches each exact full body with MCP `get_handoff`.
+When an item is a reply, `in_reply_to` carries its parent UUID (omitted on root
+handoffs).
 `limit` is the effective page size, `limit_clamped` reports when a requested
 value was forced into the supported 1–200 range, and `has_more` is true when
 another matching row exists beyond the returned page.

@@ -57,7 +57,7 @@ fn compact_action(h: &Handoff) -> serde_json::Value {
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct CheckInParams {
     /// Your agent identifier (free-form slug, 1–80 chars, [a-zA-Z0-9._-]).
-    /// Examples: "Claude-Laptop", "Codex-Buildbox".
+    /// Examples: "Claude-Laptop", "Gemini-Server".
     /// Used to filter handoffs addressed to you.
     #[serde(alias = "my_name")]
     pub agent_name: String,

@@ -80,6 +80,7 @@ async fn racing_acceptors_record_exactly_one_winner() {
         &brain,
         GetHandoffParams {
             handoff_id: row.id.to_string(),
+            include_thread: None,
         },
         Visibility::Restricted(winner),
     )

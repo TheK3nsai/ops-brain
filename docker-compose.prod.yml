@@ -12,10 +12,6 @@ services:
     security_opt:
       - no-new-privileges:true
     deploy:
-      # DO NOT add `replicas:` here — rmcp keeps MCP sessions in process
-      # memory, so a second replica would answer `Session not found` for
-      # sessions the other one holds. Load-balanced, it looks like a flaky
-      # network rather than a topology error.
       resources:
         limits:
           memory: 128m
@@ -48,7 +44,7 @@ services:
       - OPS_BRAIN_MIGRATE=true
       # rmcp 1.4+ Host header allowlist (DNS-rebind mitigation, default loopback-only)
       - OPS_BRAIN_ALLOWED_HOSTS=${OPS_BRAIN_ALLOWED_HOSTS:-}
-      # rmcp=info surfaces session lifecycle (create/KeepAliveTimeout) in `docker logs`
+      # rmcp=info surfaces transport errors and lifecycle events in `docker logs`
       - RUST_LOG=${RUST_LOG:-ops_brain=info,rmcp=info}
     ports:
       # The bus reader, on the host's loopback only: reach it through an SSH

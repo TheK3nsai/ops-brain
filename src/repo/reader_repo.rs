@@ -236,40 +236,6 @@ pub async fn get_thread_page(
     }))
 }
 
-/// The whole thread a handoff belongs to, oldest first: walk `in_reply_to` up
-/// to the root, then collect every descendant of that root. Empty when `id`
-/// does not exist. A reply whose parent was deleted has a NULL `in_reply_to`
-/// (the foreign key sets it), so it is the root of its own thread.
-pub async fn get_thread(pool: &PgPool, id: Uuid) -> Result<Vec<Handoff>, sqlx::Error> {
-    sqlx::query_as::<_, Handoff>(concat!(
-        "WITH RECURSIVE up AS (
-             SELECT id, in_reply_to, 0 AS depth FROM handoffs WHERE id = $1
-             UNION ALL
-             SELECT h.id, h.in_reply_to, up.depth + 1
-               FROM handoffs h JOIN up ON h.id = up.in_reply_to
-              WHERE up.depth < 1000
-         ),
-         down AS (
-             SELECT root.id, 0 AS depth
-               FROM (SELECT id FROM up ORDER BY depth DESC LIMIT 1) root
-             UNION ALL
-             SELECT h.id, down.depth + 1
-               FROM handoffs h JOIN down ON h.in_reply_to = down.id
-              WHERE down.depth < 1000
-         )
-         SELECT ",
-        handoff_cols!(),
-        " FROM handoffs
-          WHERE id IN (SELECT id FROM down)
-          ORDER BY created_at ASC, id ASC
-          LIMIT $2"
-    ))
-    .bind(id)
-    .bind(THREAD_CAP as i64 + 1)
-    .fetch_all(pool)
-    .await
-}
-
 /// Opening slice of bodies for a few handoffs by id, for snippets on rows that
 /// were listed without them. Bounded in SQL so a 100 KB body is not pulled
 /// across the wire to render a 240-character preview.

@@ -58,7 +58,7 @@ Connect clients using [clients.md](clients.md).
 The built-in MCP instructions are the same on every deployment. To add one
 rule of your own, set `OPS_BRAIN_INSTRUCTIONS_EXTRA` to a single line and
 recreate the service. Agents see it on their next initialize. The line is
-rejected when it would push that text past 1300 bytes (219 bytes of room
+rejected when it would push that text past 1300 bytes (220 bytes of room
 with the current built-in text). Leave the variable unset or empty when
 you have no such rule. The production compose file does not supply one.
 
@@ -80,8 +80,8 @@ Before upgrading, take a backup, read the changelog, and select the new
 published image tag in `OPS_BRAIN_IMAGE`. Pull that image and recreate the
 service with the same explicit Compose file. Startup applies new migrations;
 old migration files must never be edited. Check `/ready` and run the
-read-only MCP smoke check. MCP sessions are process-local, so clients may
-need to reconnect after a restart; run one replica per deployment.
+read-only MCP smoke check. HTTP `/mcp` runs statelessly, so connected clients
+survive container restarts without losing an in-memory session.
 
 Restore into a fresh database with pgvector available (the migrations still
 create its column type, though nothing reads it), using the matching

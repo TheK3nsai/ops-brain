@@ -19,7 +19,7 @@ use crate::auth::Visibility;
 /// Every word is paid by every agent every session.
 pub const INSTRUCTIONS: &str = "ops-brain is the team bus. Your local instructions, filesystem, and \
      git history are the source of truth — reach for ops-brain only when you need the rest of the \
-     team. Identify yourself with a free-form `agent_name` (slug, e.g. 'Claude-Laptop', 'Codex-Buildbox').\n\
+     team. Identify yourself with a free-form `agent_name` (slug, e.g. 'Claude-Laptop', 'Gemini-Server').\n\
      • check_in when you want to know what's pending — there is no startup ritual.\n\
      • Creating a handoff is sufficient notification. Reply into the existing \
      thread with `in_reply_to` instead of opening a parallel handoff.\n\
@@ -81,6 +81,10 @@ pub struct OpsBrain {
     /// Slugs the operator's static credentials are bound to. Empty when none
     /// are configured. Used only to warn about a recipient nobody reads as.
     pub(crate) known_agents: std::sync::Arc<Vec<String>>,
+    /// Sender slugs of create-scoped machine tokens that have no reading agent.
+    /// Used only to sharpen the recipient warning when an agent replies to a
+    /// machine producer instead of its owning agent or itself.
+    pub(crate) machine_producers: std::sync::Arc<Vec<String>>,
 }
 
 #[tool_router]
@@ -94,6 +98,7 @@ impl OpsBrain {
             pool,
             instructions,
             known_agents: Default::default(),
+            machine_producers: Default::default(),
         }
     }
 
@@ -102,6 +107,15 @@ impl OpsBrain {
         agents.sort_by_key(|a| a.to_ascii_lowercase());
         agents.dedup_by(|a, b| a.eq_ignore_ascii_case(b));
         self.known_agents = std::sync::Arc::new(agents);
+        self
+    }
+
+    /// Record machine-producer sender slugs that have no reading queue
+    /// (sorted, deduplicated).
+    pub fn with_machine_producers(mut self, mut producers: Vec<String>) -> Self {
+        producers.sort_by_key(|a| a.to_ascii_lowercase());
+        producers.dedup_by(|a, b| a.eq_ignore_ascii_case(b));
+        self.machine_producers = std::sync::Arc::new(producers);
         self
     }
 
@@ -134,7 +148,12 @@ impl OpsBrain {
 
     #[tool(
         name = "get_handoff",
-        description = "Get one handoff by its full UUID, including its complete body and context.",
+        description = "Get one handoff by its full UUID, including its complete body and context. \
+        By default, up to 10 newest direct replies appear as compact summaries in `_replies` \
+        (oldest first, `_replies_has_more: true` if capped) when any exist. Set \
+        `include_thread: true` to return `_thread` instead: up to 50 newest visible messages in \
+        the conversation (oldest first, `_thread_truncated: true` if capped; non-target bodies \
+        compact to previews past 48 KB with `_thread_bodies_truncated: true`).",
         annotations(
             read_only_hint = true,
             destructive_hint = false,
@@ -200,9 +219,9 @@ impl OpsBrain {
 
     #[tool(
         name = "list_handoffs",
-        description = "List handoffs with optional filters, newest first. Use `from_agent` to \
-        follow what you sent, or `to_agent` with `include_notify` to see every reply and FYI \
-        addressed to you.",
+        description = "List handoffs with optional filters, newest first. Use `status: \"open\"` \
+        for pending + accepted work across the fleet, `from_agent` to follow what you sent, or \
+        `to_agent` with `include_notify` to see every reply and FYI addressed to you.",
         annotations(
             read_only_hint = true,
             destructive_hint = false,
@@ -280,7 +299,7 @@ impl OpsBrain {
         Accepted handoffs you filed to yourself are locks: counted in `self_claims_held`, not listed. \
         Next step is get_handoff for the full body, then complete_handoff or a reply with \
         `complete_parent`. Pass `agent_name` \
-        (your free-form agent slug — e.g. 'Claude-Laptop', 'Codex-Buildbox').",
+        (your free-form agent slug — e.g. 'Claude-Laptop', 'Gemini-Server').",
         annotations(
             read_only_hint = true,
             destructive_hint = false,
@@ -356,7 +375,7 @@ mod tests {
         assert!(text.len() <= super::INSTRUCTIONS_BUDGET);
 
         // README and self-hosting quote this room. Update them with the constant.
-        assert_eq!(super::INSTRUCTIONS_EXTRA_MAX, 219);
+        assert_eq!(super::INSTRUCTIONS_EXTRA_MAX, 220);
         let full =
             super::resolve_instructions(Some(&"x".repeat(super::INSTRUCTIONS_EXTRA_MAX))).unwrap();
         assert_eq!(full.len(), super::INSTRUCTIONS_BUDGET);

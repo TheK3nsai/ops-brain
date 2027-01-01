@@ -6,9 +6,11 @@ What we build, what we don't, why. Philosophy first. Shipped-work history lives 
 
 **ops-brain is the team bus, not a brain.** Local is the source of truth — each
 agent's per-machine instructions are its scope, its filesystem is its state, its
-git history is its memory. ops-brain exists for the handful of things agents
-genuinely cannot do alone: handoffs between machines and vendors, exact work
-retrieval, and narrow machine-to-agent wake signals.
+git history is its memory. Native single-vendor swarms and agent teams own
+same-host, same-session parallel work. ops-brain exists for the handful of
+things agents genuinely cannot do alone: durable handoffs across machines,
+vendors, and sessions, exact thread retrieval, narrow machine-to-agent wake
+signals, and read-only operator oversight.
 **If a question can be answered without ops-brain, it should be.**
 
 **We kill without mercy.** Any tool, feature, or scaffolding that an agent can
@@ -215,6 +217,16 @@ that stalled for lack of sub-minute delivery.
 Deliberate calls with their reasons. If real friction shows up, re-open the
 question from first principles.
 
+- **Stateless MCP HTTP (`legacy_session_mode: false`, `json_response: true`).**
+  `ops-brain` holds no per-session state and emits no server-initiated
+  notifications, so in-memory MCP sessions only produced `Session not found`
+  errors after idle pauses and container restarts. Running statelessly across
+  both legacy (`2025-*`) and `2026-07-28` MCP clients eliminates session
+  eviction and keeps restarts transparent.
+- **No MCP Tasks, Sampling, or Elicitation.** Tool calls here are sub-10 ms
+  database reads/writes; a handoff already is the durable async work item
+  across sessions, and ops-brain is a deterministic bus, not an LLM
+  orchestrator.
 - **Server-side recurrence, structured handoff columns, webhooks-out.**
   Producers' own schedulers plus `dedupe_key` idempotency cover recurrence; the
   versioned `context` convention covers structure (promote a field only if a
