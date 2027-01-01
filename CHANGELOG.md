@@ -43,6 +43,17 @@ All notable changes to this project will be documented in this file.
   `PreInvocation` hook guidance in `docs/clients.md`, and recorded where
   ops-brain sits alongside native single-vendor swarms in `ROADMAP.md`.
 
+### Removed
+
+- **Unused plugin packaging targets and manual catalog pin bumps**: retired the
+  `codex`, `grok`, and `cursor` targets from `scripts/package-plugin.py`,
+  deleted the root `.cursor-plugin/marketplace.json`, moved the plugin source
+  manifest to `plugins/ops-brain-bus/.claude-plugin/plugin.json` (v0.4.0,
+  Claude Code only), removed the `--codex` and `--grok` native harnesses from
+  `scripts/test-oauth-flow.py` and their retired gotchas from `GOTCHAS.md`,
+  and stopped manually bumping stalled external catalog PRs in
+  `docs/listings.md` (automated listings remain active).
+
 ## [8.3.1] — 2026-12-10
 
 ### Security

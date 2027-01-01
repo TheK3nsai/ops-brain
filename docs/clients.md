@@ -10,8 +10,8 @@ which model or background worker is using it.
 | Client | Connection | Authentication | Verification |
 |---|---|---|---|
 | Claude Code | Streamable HTTP `/mcp`, or trusted local stdio | Per-agent bearer or OAuth | Existing bearer fleet use; OAuth fixture |
-| Codex CLI | Streamable HTTP `/mcp`, or trusted local stdio | Per-agent bearer or OAuth | Historically verified in fleet use; real Auth0 with installed plugin |
-| Grok CLI | Streamable HTTP `/mcp` | Per-agent bearer or OAuth | Historically verified in fleet use; real Auth0 with installed plugin |
+| Codex CLI | Streamable HTTP `/mcp`, or trusted local stdio | Per-agent bearer or OAuth | Historically verified in fleet use; real Auth0 OAuth verification |
+| Grok CLI | Streamable HTTP `/mcp` | Per-agent bearer or OAuth | Historically verified in fleet use; real Auth0 OAuth verification |
 | Grok Bot | Remote HTTPS `/mcp` | Bot credential | Existing fleet round trip with a restricted token |
 | Antigravity CLI | Streamable HTTP `/mcp` (`serverUrl`) | Per-agent bearer | In production use (multiple agents); also ran with its predecessor, Gemini CLI |
 | Claude web and apps | Remote custom connector, HTTPS `/mcp` | OAuth (pre-registered client) | Verified in production with an external OAuth provider and restricted binding |
@@ -19,17 +19,12 @@ which model or background worker is using it.
 
 All clients see the same 8 tools over the standard MCP initialization flow.
 
-The [plugin source](../plugins/ops-brain-bus/README.md) builds local packages
-from the same skill and metadata for Claude Code, Codex CLI, Grok Build and
-Cursor. Manifest validators cover packaging; the isolated
-[OAuth fixture](oauth.md#validation-status) also installs the generated
-Claude/Codex/Grok plugins, verifies native sign-in and runs native Codex and
-Grok handoffs. Codex and Grok plugins also passed real Auth0 production
-connections and saved-grant reconnection. A model-selected handoff between
-their regular profiles passed acceptance, completion and a threaded reply.
-That page records tested versions and remaining gaps. Use `--target codex`
-for local Codex installation; see the [format gotcha](../GOTCHAS.md#mcp-clients).
-These checks do not establish public directory approval.
+The [plugin source](../plugins/ops-brain-bus/README.md) builds a local package
+for Claude Code from the shared workflow skill and MCP endpoint template. The
+isolated [OAuth fixture](oauth.md#validation-status) also installs the generated
+Claude Code plugin and verifies native sign-in and persisted-grant reconnection.
+Other MCP clients connect directly over Streamable HTTP `/mcp` using the setups
+below. These checks do not establish public directory approval.
 
 ## Claude Code and Codex
 
@@ -98,9 +93,6 @@ arguments. [Vendor MCP documentation](https://docs.x.ai/build/features/mcp-serve
 Choose a custom MCP server using **Remote HTTPS**, set the public `/mcp` URL,
 and supply the seat's credential through the secure connection setup. A
 shared Bot key gives everyone the same ops-brain seat. [Team Bot connection documentation](https://docs.x.ai/grok-bot/team-bots).
-The [`ops-brain-bus` plugin](../plugins/ops-brain-bus/) packages the same
-connector (URL plus per-agent bearer) with the handoff skill; its marketplace
-listing is pending review ([listings](listings.md)).
 
 Each Bot passes its own slug, such as `Grok-Bot-<Name>`, as `agent_name` and
 `from_agent`. A family credential's `accept_handoff` without `agent_name` is
@@ -197,7 +189,7 @@ approval behavior:
 
 ```bash
 python3 scripts/mcp-smoke.py --url https://ops.example.com/mcp \
-  --token-file /absolute/private/path/agent-token --agent Codex-Buildbox
+  --token-file /absolute/private/path/agent-token --agent Gemini-Server
 ```
 
 `--exercise` creates and completes two test notifications, checks threading,

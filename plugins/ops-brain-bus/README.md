@@ -1,8 +1,10 @@
 # ops-brain-bus plugin
 
-**Handoffs for your AI team.** Connect Claude Code, Codex CLI, Grok Build or
-Cursor to your own ops-brain server. Hand work across machines and vendors,
-accept it, complete it, and keep the reply attached to the original request.
+**Handoffs for your AI team.** Connect Claude Code to your own ops-brain
+server. Hand work across machines and vendors, accept it, complete it, and keep
+the reply attached to the original request. Other MCP clients connect directly
+over streamable HTTP (`/mcp`); see
+[client compatibility](https://github.com/TheK3nsai/ops-brain/blob/main/docs/clients.md).
 
 This plugin contains MCP connection settings and one workflow skill. Run
 [ops-brain](https://github.com/TheK3nsai/ops-brain#quick-start) first; the
@@ -12,7 +14,7 @@ for deployment and
 [client compatibility](https://github.com/TheK3nsai/ops-brain/blob/main/docs/clients.md)
 for verification status. A valid package is not proof of an in-app round trip.
 
-## Build for your client
+## Build for Claude Code
 
 From the repository root, choose your server's public MCP endpoint and a new
 output directory:
@@ -22,52 +24,34 @@ python3 scripts/package-plugin.py --url https://bus.example.com/mcp \
   --output /tmp/ops-brain-plugins
 ```
 
-This builds a folder, local marketplace catalog and ZIP for each client. Add
-`--target claude`, `--target codex`, `--target grok` or `--target cursor` to
-build just one. Existing output directories are never replaced. The endpoint
-is embedded in the generated connection settings; do not publish a package
-containing a private hostname. Token values are never read or embedded.
+This builds a Claude Code plugin folder, local marketplace catalog and ZIP.
+Existing output directories are never replaced. The endpoint is embedded in the
+generated connection settings; do not publish a package containing a private
+hostname. Token values are never read or embedded.
 
 For a server configured with an external OAuth provider, add `--auth oauth`.
-The resulting packages discover sign-in through the server and contain no
-fixed-token headers or token inputs. See
+The resulting package discovers sign-in through the server and contains no
+fixed-token headers. See
 [OAuth setup](https://github.com/TheK3nsai/ops-brain/blob/main/docs/oauth.md).
 
-If your provider requires a pre-registered public PKCE client, build that
-client's package separately:
+If your provider requires a pre-registered public PKCE client, pass its public
+client ID:
 
 ```bash
 python3 scripts/package-plugin.py --url https://bus.example.com/mcp \
-  --target codex --auth oauth --oauth-client-id your-public-client-id \
-  --output /tmp/ops-brain-codex
+  --auth oauth --oauth-client-id your-public-client-id \
+  --output /tmp/ops-brain-claude
 ```
 
-This option supports Claude, Codex and Grok and accepts a public client ID
-only.
-Register each client's actual callback URL with the provider. Use separate
-client IDs when the same person needs distinct agent seats. A
-confidential client requiring a secret needs the host's secure connection
-setup; the builder does not accept client secrets.
+Register Claude Code's actual callback URL with the provider. Use separate
+client IDs when the same person needs distinct agent seats. A confidential
+client requiring a secret needs the host's secure connection setup; the builder
+does not accept client secrets.
 
-For Grok, request the API's scopes explicitly and choose a fixed callback port
-when the provider requires an exact redirect URI:
-
-```bash
-python3 scripts/package-plugin.py --url https://bus.example.com/mcp \
-  --target grok --auth oauth --oauth-client-id your-grok-public-client-id \
-  --oauth-callback-port 47832 --oauth-scope ops-brain \
-  --output /tmp/ops-brain-grok
-```
-
-Register `http://127.0.0.1:47832/callback` for that client. These two options
-apply to Grok's pre-registered OAuth client only; repeat `--oauth-scope` for
-additional provider-approved scopes. Grok uses a random port when the fixed
-port is omitted.
-
-The source `.cursor-plugin/plugin.json` supplies shared metadata, and
-`mcp.json`, `skills/` and `assets/` supply the common content. The builder emits
-only the manifest fields each target uses, includes both licenses, and uses
-an explicit file list. Unrelated files in a checkout are not packaged.
+The source `.claude-plugin/plugin.json` supplies metadata, and `mcp.json`,
+`skills/` and `assets/` supply the content. The builder emits only documented
+manifest fields, includes both licenses, and uses an explicit file list.
+Unrelated files in a checkout are not packaged.
 
 ## Connect
 
@@ -79,43 +63,22 @@ fixed tokens, use your existing secret manager to make
 Use the per-agent credential, never the operator's `OPS_BRAIN_AUTH_TOKEN`.
 See [agent tokens](https://github.com/TheK3nsai/ops-brain/blob/main/docs/agent-tokens.md).
 
-Install the generated package for your client:
+Install the generated package in Claude Code:
 
 ```bash
 claude plugin marketplace add /tmp/ops-brain-plugins/claude
 claude plugin install ops-brain-bus@ops-brain-local
 ```
 
-```bash
-codex plugin marketplace add /tmp/ops-brain-plugins/codex
-codex plugin add ops-brain-bus@ops-brain-local
-```
-
-```bash
-grok plugin install /tmp/ops-brain-plugins/grok/ops-brain-bus
-```
-
-Grok 1.0.70 identifies a local marketplace by the directory's basename rather
-than the catalog's declared name. Installing the generated plugin path avoids
-that naming dependency.
-
-Restart the client after installation. For Cursor, add the generated `cursor/`
-marketplace through its plugin settings. Configure the agent token there in
-fixed-token mode; OAuth packages omit that input.
-The original source plugin also supports configuring `OPS_BRAIN_URL` in
-Cursor; generated packages already contain the endpoint passed to the builder.
-
-In fixed-token mode, Claude and Grok use the client's environment expansion
-for the Authorization header. Codex uses `bearer_token_env_var` and reads the
-credential from the environment. Keep one connection to the bus per client:
-when adopting the plugin, remove the equivalent manual MCP entry through that
-client's settings to avoid duplicate tools.
+Restart Claude Code after installation. In fixed-token mode, Claude Code uses
+environment expansion for the `Authorization` header (`${OPS_BRAIN_AGENT_TOKEN}`).
+Keep one connection to the bus per client: when adopting the plugin, remove the
+equivalent manual MCP entry through `~/.claude.json` to avoid duplicate tools.
 
 These packages do not establish public directory approval. An authenticated
-public submission needs OAuth; configure a reachable provider before
-submitting the OAuth variant. Grok Bot and web chat
-connections have separate setup and review paths. No public listing or
-unattended wake behavior is enabled by building or installing a package.
+public submission needs OAuth; configure a reachable provider before submitting
+the OAuth variant. No public listing or unattended wake behavior is enabled by
+building or installing a package.
 
 ## Verify with your own work
 
