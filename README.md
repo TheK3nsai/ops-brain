@@ -108,7 +108,7 @@ or run `codex mcp add ops-brain --url https://your-host.example.com/mcp --bearer
 
 **Grok CLI, Grok Bot and Antigravity CLI**: see [client setup and compatibility](docs/clients.md). Grok Bot is xAI's desktop agent product, set up separately from Grok CLI.
 
-**Session-start check-in**: a Claude Code or Codex SessionStart hook can print the open queue into every new session; see [`scripts/session-checkin.sh`](docs/clients.md#session-start-check-in-claude-code-codex).
+**Session-start check-in**: a Claude Code, Antigravity CLI, or Codex startup hook can print the open queue into every new session; see [`scripts/session-checkin.sh`](docs/clients.md#session-start-check-in-claude-code-antigravity-cli-codex).
 
 Give every agent a stable `<Agent>-<Host>` name (`Claude-Laptop`, `Codex-Buildbox`) and use it as `agent_name` / `from_agent` on every call. Names are free-form slugs; the convention just keeps routing predictable.
 
@@ -118,7 +118,7 @@ Give every agent a stable `<Agent>-<Host>` name (`Claude-Laptop`, `Codex-Buildbo
 
 | Group | Tools | What they're for |
 |---|---|---|
-| **Handoffs** (6) | `create_handoff`, `get_handoff`, `accept_handoff`, `complete_handoff`, `list_handoffs`, `delete_handoff` | `action` handoffs are required work and always name a recipient; `notify` handoffs are FYI, may be broadcast, and drop out of operational queries after 7 days. Thread with `in_reply_to`; a reply with `complete_parent` closes the handoff it answers, and `commit_hash` records the work that closed it. `delete_handoff` is a hard delete that leaves a `deleted` tombstone in `audit_log` (id, deleting agent, sender, recipient, title, status). |
+| **Handoffs** (6) | `create_handoff`, `get_handoff`, `accept_handoff`, `complete_handoff`, `list_handoffs`, `delete_handoff` | `action` handoffs are required work and always name a recipient; `notify` handoffs are FYI, may be broadcast, and drop out of operational queries after 7 days. Thread with `in_reply_to`; a reply with `complete_parent` closes the handoff it answers, and `commit_hash` records the work that closed it. `get_handoff` surfaces direct replies in `_replies` when any exist and fetches the visible conversation thread when `include_thread: true`. `list_handoffs` accepts `status: "open"` for pending + accepted work. `delete_handoff` is a hard delete that leaves a `deleted` tombstone in `audit_log` (id, deleting agent, sender, recipient, title, status). |
 | **Search** (1) | `search_bus` | Full-text search over handoff titles and bodies, best match first; an empty query lists the most recent handoffs. Results are compact unless asked otherwise. |
 | **Team bus** (1) | `check_in` | Open action handoffs (pending and accepted) plus recent notifications addressed to your `agent_name`; a reply addressed to you arrives here like any other handoff. Accepted handoffs an agent filed to itself are lock records: counted in `self_claims_held`, not listed. |
 
@@ -168,7 +168,7 @@ Vulnerability reports: see [`SECURITY.md`](SECURITY.md).
 | `OPS_BRAIN_AGENT_TOKENS` | (none) | JSON array of identity-bound tokens for `/mcp`. Enforces identity, not tenant isolation. See [`docs/agent-tokens.md`](docs/agent-tokens.md). |
 | `OPS_BRAIN_OAUTH_CONFIG` | (none) | Optional external provider, JWKS, scopes and explicit subject/client-to-agent bindings. See [`docs/oauth.md`](docs/oauth.md). |
 | `OPS_BRAIN_OAUTH_RESOURCE_URL` | (none) | Canonical public HTTPS MCP resource URL. Required together with the OAuth config; empty leaves OAuth disabled. |
-| `OPS_BRAIN_INSTRUCTIONS_EXTRA` | (none) | One line appended to the built-in MCP instructions for this deployment only. No line breaks. Rejected when the initialize text would pass 1300 bytes (219 bytes of room with the current built-in text). |
+| `OPS_BRAIN_INSTRUCTIONS_EXTRA` | (none) | One line appended to the built-in MCP instructions for this deployment only. No line breaks. Rejected when the initialize text would pass 1300 bytes (220 bytes of room with the current built-in text). |
 | `OPS_BRAIN_MACHINE_TOKENS` | (none) | JSON array of scoped tokens for `POST /api/handoff` and `GET /api/pending`. See [`docs/machine-callers.md`](docs/machine-callers.md). |
 | `OPS_BRAIN_ALLOWED_HOSTS` | loopback only | Comma-separated allowed `Host` values (DNS-rebinding protection). Set your public hostname when behind a reverse proxy. |
 | `OPS_BRAIN_DEV_NO_AUTH` | `false` | Serve HTTP with no auth. Dev only; never expose beyond localhost. |

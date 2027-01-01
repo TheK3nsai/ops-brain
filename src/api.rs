@@ -383,6 +383,8 @@ pub struct PendingItem {
     pub origin: String,
     pub from_agent: String,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub in_reply_to: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub dedupe_key: Option<String>,
     pub repeat_count: i32,
     pub created_at: chrono::DateTime<chrono::Utc>,
@@ -461,6 +463,7 @@ pub async fn list_pending(
             category: h.category,
             origin: h.origin,
             from_agent: h.from_agent,
+            in_reply_to: h.in_reply_to.map(|id| id.to_string()),
             dedupe_key: h.dedupe_key,
             repeat_count: h.repeat_count,
             created_at: h.created_at,

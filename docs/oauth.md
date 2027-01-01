@@ -173,7 +173,8 @@ and gives each child a temporary home at its normal path. `HOME` and
 `CODEX_HOME` keep their original values. Configuration, credentials and
 certificate trust changes stay inside the fixture and are removed on exit.
 
-Verified with Codex 0.165.0, Claude Code 2.1.312 and Grok Build 1.0.70 on 2026-10-29:
+Verified with Codex 0.165.0, Claude Code 2.1.312 and Grok Build 1.0.70 on 2026-10-29
+(against v6.x's 13-tool surface; the fixture now asserts the current 8-tool surface):
 
 - Claude and Codex install the generated plugin from its local marketplace and
   complete native OAuth sign-in against the HTTPS fixture.
@@ -199,6 +200,7 @@ plugin. Grok used only the four MCP operations needed for that acknowledgement.
 
 Add `--rust-tests` to run the Rust suite against the same isolated database.
 
-Real-provider Claude Code, Claude web, Cursor sign-in and public directory
-approval remain unverified. Operator provider setup remains necessary for
+Real-provider Claude Code, Cursor sign-in and public directory
+approval remain unverified (Claude web/apps custom connector OAuth is verified
+in production). Operator provider setup remains necessary for
 each new seat outside the fixture. No new scheduling or delivery path is added.

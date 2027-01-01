@@ -35,6 +35,108 @@ pub async fn get_handoff(pool: &PgPool, id: Uuid) -> Result<Option<Handoff>, sql
     .await
 }
 
+/// Compact metadata for a direct reply under a handoff, surfaced on
+/// `get_handoff` so callers see pre-triage notes, blockers, and superseding
+/// replies without extra round trips.
+#[derive(Debug, Clone, serde::Serialize, sqlx::FromRow)]
+pub struct ReplySummary {
+    pub id: Uuid,
+    pub from_agent: String,
+    pub to_agent: Option<String>,
+    pub status: String,
+    pub category: String,
+    pub priority: String,
+    pub title: String,
+    pub created_at: chrono::DateTime<chrono::Utc>,
+}
+
+/// Direct replies to `parent_id`, returning up to `limit` newest replies in
+/// chronological (oldest-first) order, filtered in SQL by `party` so
+/// restricted tokens never see or count out-of-boundary replies. Unlike
+/// operational queue queries, thread replies do not age out after 7 days.
+/// Pass `cap + 1` to detect whether older replies were omitted.
+pub async fn list_direct_replies(
+    pool: &PgPool,
+    parent_id: Uuid,
+    party: Option<&str>,
+    limit: i64,
+) -> Result<Vec<ReplySummary>, sqlx::Error> {
+    let scope = super::party_clause(2, "");
+    // Static SQL template: only `party_clause` ($2) is interpolated; all values bind.
+    let sql = format!(
+        "SELECT id, from_agent, to_agent, status, category, priority, title, created_at
+           FROM (
+               SELECT id, from_agent, to_agent, status, category, priority, title, created_at
+                 FROM handoffs
+                WHERE in_reply_to = $1 AND {scope}
+                ORDER BY created_at DESC, id DESC
+                LIMIT $3
+           ) recent
+          ORDER BY created_at ASC, id ASC"
+    );
+    sqlx::query_as::<_, ReplySummary>(AssertSqlSafe(sql))
+        .bind(parent_id)
+        .bind(party)
+        .bind(limit)
+        .fetch_all(pool)
+        .await
+}
+
+/// Visible conversation thread containing `id`: walk `in_reply_to` up to the
+/// highest contiguous visible ancestor, then collect all contiguous visible
+/// descendants. Every recursive step enforces `party_clause` so a restricted
+/// token cannot traverse through or infer hidden rows.
+///
+/// Returns up to `limit` newest messages in chronological (oldest-first) order.
+/// Pass `cap + 1` to detect whether earlier messages were omitted.
+pub async fn get_visible_thread(
+    pool: &PgPool,
+    id: Uuid,
+    party: Option<&str>,
+    limit: i64,
+) -> Result<Vec<Handoff>, sqlx::Error> {
+    let scope_self = super::party_clause(2, "");
+    let scope_h = super::party_clause(2, "h.");
+    // Static SQL template: only `HANDOFF_COLS` and `party_clause` ($2) are
+    // interpolated; all caller values bind.
+    let sql = format!(
+        "WITH RECURSIVE up AS (
+             SELECT id, in_reply_to, 0 AS depth
+               FROM handoffs
+              WHERE id = $1 AND {scope_self}
+             UNION ALL
+             SELECT h.id, h.in_reply_to, up.depth + 1
+               FROM handoffs h
+               JOIN up ON h.id = up.in_reply_to
+              WHERE up.depth < 1000 AND {scope_h}
+         ),
+         down AS (
+             SELECT root.id, 0 AS depth
+               FROM (SELECT id FROM up ORDER BY depth DESC LIMIT 1) root
+             UNION ALL
+             SELECT h.id, down.depth + 1
+               FROM handoffs h
+               JOIN down ON h.in_reply_to = down.id
+              WHERE down.depth < 1000 AND {scope_h}
+         )
+         SELECT {HANDOFF_COLS}
+           FROM (
+               SELECT {HANDOFF_COLS}
+                 FROM handoffs
+                WHERE id IN (SELECT id FROM down) AND {scope_self}
+                ORDER BY created_at DESC, id DESC
+                LIMIT $3
+           ) recent
+          ORDER BY created_at ASC, id ASC"
+    );
+    sqlx::query_as::<_, Handoff>(AssertSqlSafe(sql))
+        .bind(id)
+        .bind(party)
+        .bind(limit)
+        .fetch_all(pool)
+        .await
+}
+
 const INSERT_HANDOFF: &str =
     "INSERT INTO handoffs (id, from_agent, to_agent, priority, category, title, body, context, in_reply_to)
      VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
@@ -489,6 +591,7 @@ pub async fn list_handoffs(
     limit: i64,
 ) -> Result<Vec<Handoff>, sqlx::Error> {
     let status_filter = match status {
+        Some("open") => StatusFilter::Open,
         Some(s) => StatusFilter::Exact(s),
         None => StatusFilter::Any,
     };

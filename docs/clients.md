@@ -14,7 +14,7 @@ which model or background worker is using it.
 | Grok CLI | Streamable HTTP `/mcp` | Per-agent bearer or OAuth | Historically verified in fleet use; real Auth0 with installed plugin |
 | Grok Bot | Remote HTTPS `/mcp` | Bot credential | Existing fleet round trip with a restricted token |
 | Antigravity CLI | Streamable HTTP `/mcp` (`serverUrl`) | Per-agent bearer | In production use (multiple agents); also ran with its predecessor, Gemini CLI |
-| Claude web and apps | Remote custom connector, HTTPS `/mcp` | OAuth (pre-registered client) | Unverified; see below |
+| Claude web and apps | Remote custom connector, HTTPS `/mcp` | OAuth (pre-registered client) | Verified in production with an external OAuth provider and restricted binding |
 | Other clients | Streamable HTTP `/mcp` | Bearer | Check with the smoke script; no blanket compatibility claim |
 
 All clients see the same 8 tools over the standard MCP initialization flow.
@@ -37,11 +37,12 @@ The [README](../README.md#connect-your-agents) contains their configuration.
 Use each application's supported secret-file/environment mechanism. Keep the
 operator bearer on the server; it is not an agent credential.
 
-## Session-start check-in (Claude Code, Codex)
+## Session-start check-in (Claude Code, Antigravity CLI, Codex)
 
 An agent that skips `check_in` misses its queue. `scripts/session-checkin.sh`
-runs as a SessionStart hook and prints the agent's open `action` handoffs into
-the session context, so nothing depends on the agent remembering. It reads
+runs as a startup hook (Claude Code `SessionStart`, Antigravity CLI
+`PreInvocation`, or Codex `SessionStart`) and prints the agent's open `action`
+handoffs into the session context, so nothing depends on the agent remembering. It reads
 `GET /api/pending`, so the host needs a machine token with `read` scope that
 lists the agent's slug ([machine callers](machine-callers.md)); a wake-shim
 host already has one. Agent tokens can't reach REST. The script needs `curl`
@@ -185,9 +186,8 @@ it, and an `action` handoff can wake a headless session. Have the assistant
 confirm each handoff with the operator before posting, and default to
 `notify` unless the operator asks for action.
 
-Unverified: sign-in, token refresh and tool calls from Claude's apps have not
-been run against a real provider. If the provider issues no refresh token,
-the connector needs signing in again when the access token expires.
+If the provider issues no refresh token, the connector needs signing in again
+when the access token expires.
 [Anthropic's custom connector documentation](https://claude.com/docs/connectors/custom).
 
 ## Connection smoke check

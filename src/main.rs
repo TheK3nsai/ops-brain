@@ -199,19 +199,16 @@ async fn main() -> anyhow::Result<()> {
             allowed_hosts_was_set,
         } => {
             use rmcp::transport::streamable_http_server::{
-                session::local::LocalSessionManager,
+                session::never::NeverSessionManager,
                 tower::{StreamableHttpServerConfig, StreamableHttpService},
             };
-            use std::time::Duration;
 
-            // rmcp's SessionConfig::DEFAULT_KEEP_ALIVE is 300s — sessions
-            // get evicted server-side after 5 minutes of idle, and existing
-            // MCP clients don't auto-reinitialize on the resulting 404. Bumping
-            // to 1h covers normal coding pauses while still reaping genuine
-            // zombies in reasonable time.
-            let mut session_manager = LocalSessionManager::default();
-            session_manager.session_config.keep_alive = Some(Duration::from_secs(3600));
-            let session_manager = Arc::new(session_manager);
+            // OpsBrain holds no per-session state and emits no server-initiated
+            // notifications, so every MCP request — both legacy (2025-*) and
+            // 2026-07-28 — runs statelessly with plain JSON responses. Clients
+            // never hit `Session not found` after idle pauses or container
+            // restarts, and no session memory accumulates in the process.
+            let session_manager = Arc::new(NeverSessionManager::default());
 
             if auth_state.main_token.is_none() {
                 tracing::warn!(
@@ -222,7 +219,9 @@ async fn main() -> anyhow::Result<()> {
 
             let api_state = Arc::new(api::ApiState { pool: pool.clone() });
 
-            let mut http_config = StreamableHttpServerConfig::default();
+            let mut http_config = StreamableHttpServerConfig::default()
+                .with_legacy_session_mode(false)
+                .with_json_response(true);
             if !parsed_hosts.is_empty() {
                 tracing::info!("HTTP allowed_hosts: {:?}", parsed_hosts);
                 http_config = http_config.with_allowed_hosts(parsed_hosts);
@@ -297,17 +296,19 @@ async fn main() -> anyhow::Result<()> {
                 )
                 .chain(oauth.iter().flat_map(|o| o.bound_agents()))
                 .collect();
+            let machine_producers: Vec<String> = auth_state
+                .machine_tokens
+                .iter()
+                .filter(|t| t.has_scope("create"))
+                .map(|t| t.from_agent.clone())
+                .filter(|p| !known_agents.iter().any(|k| auth::slug_matches(k, p)))
+                .collect();
+            let brain = OpsBrain::with_instructions(pool.clone(), session_instructions)
+                .with_known_agents(known_agents)
+                .with_machine_producers(machine_producers);
             let mcp_cancel = http_config.cancellation_token.clone();
-            let mcp_service = StreamableHttpService::new(
-                move || {
-                    Ok(
-                        OpsBrain::with_instructions(pool.clone(), session_instructions.clone())
-                            .with_known_agents(known_agents.clone()),
-                    )
-                },
-                session_manager,
-                http_config,
-            );
+            let mcp_service =
+                StreamableHttpService::new(move || Ok(brain.clone()), session_manager, http_config);
 
             let api_routes = axum::Router::new()
                 .route("/briefing", axum::routing::post(api::generate_briefing))

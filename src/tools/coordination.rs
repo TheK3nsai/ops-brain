@@ -11,7 +11,7 @@ use rmcp::model::*;
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct CreateHandoffParams {
     /// Sender agent (free-form slug, 1–80 chars, [a-zA-Z0-9._-]).
-    /// Examples: "Claude-Laptop", "Codex-Buildbox".
+    /// Examples: "Claude-Laptop", "Gemini-Server".
     #[serde(alias = "from_machine")]
     pub from_agent: String,
     /// Target agent (free-form slug, same form as `from_agent`). Required for
@@ -50,6 +50,13 @@ pub struct CreateHandoffParams {
 pub struct GetHandoffParams {
     /// Full handoff UUID.
     pub handoff_id: String,
+    /// When true, return `_thread` (up to 50 newest visible messages in the
+    /// conversation, oldest first; omits `_replies`, sets `_thread_truncated`
+    /// if capped and `_thread_bodies_truncated` if non-target bodies compacted
+    /// past 48 KB). When false or omitted, direct replies appear in `_replies`
+    /// (up to 10 newest, oldest first, `_replies_has_more: true` if capped)
+    /// when any exist.
+    pub include_thread: Option<bool>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -73,8 +80,8 @@ pub struct CompleteHandoffParams {
 
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct ListHandoffsParams {
-    /// Filter by status: pending, accepted, or completed (`merged` matches
-    /// legacy rows only)
+    /// Filter by status: open (pending + accepted), pending, accepted, or
+    /// completed
     pub status: Option<String>,
     /// Filter by target agent (free-form slug; exact match, case-insensitive).
     #[serde(alias = "to_machine")]
@@ -279,7 +286,11 @@ pub async fn handle_create_handoff(
     // The roster would describe the deployment to a caller that is kept
     // outside it, so a restricted caller gets no recipient check.
     if let (Some(target), None) = (to_agent.as_deref(), vis.party()) {
-        warnings.extend(unbound_recipient_warning(&brain.known_agents, target));
+        warnings.extend(unbound_recipient_warning(
+            &brain.known_agents,
+            &brain.machine_producers,
+            target,
+        ));
     }
 
     if parent_closed.is_none() && warnings.is_empty() {
@@ -362,19 +373,97 @@ const KNOWN_AGENTS_LISTED: usize = 20;
 /// poller picks the handoff up (only a human reading the briefing would see
 /// it). Never refuses the write. With no bindings configured
 /// (stdio, dev, a main-bearer-only server) there is nothing to check against.
-fn unbound_recipient_warning(known: &[String], target: &str) -> Option<String> {
-    if known.is_empty() || known.iter().any(|b| crate::auth::slug_matches(b, target)) {
+fn unbound_recipient_warning(
+    known: &[String],
+    machine_producers: &[String],
+    target: &str,
+) -> Option<String> {
+    if known.is_empty() && machine_producers.is_empty() {
         return None;
     }
-    let tail = if known.len() <= KNOWN_AGENTS_LISTED {
-        format!("bound slugs: {}", known.join(", "))
+    if known.iter().any(|b| crate::auth::slug_matches(b, target)) {
+        return None;
+    }
+    let tail = if known.is_empty() {
+        String::new()
+    } else if known.len() <= KNOWN_AGENTS_LISTED {
+        format!("; bound slugs: {}", known.join(", "))
     } else {
-        format!("{} slugs are bound; check the spelling", known.len())
+        format!("; {} slugs are bound; check the spelling", known.len())
     };
+    if machine_producers
+        .iter()
+        .any(|p| p.eq_ignore_ascii_case(target))
+    {
+        return Some(format!(
+            "'{target}' is a machine producer, not an agent with a queue — address replies to \
+             the agent owning it (or to yourself as a notify note on this thread){tail}"
+        ));
+    }
+    if known.is_empty() {
+        return None;
+    }
     Some(format!(
         "no credential on this deployment is bound to '{target}', so no agent or poller will \
-         pick this handoff up; {tail}"
+         pick this handoff up{tail}"
     ))
+}
+
+/// Direct replies surfaced on default `get_handoff` before reporting `_replies_has_more`.
+const DIRECT_REPLIES_LIMIT: usize = 10;
+/// Maximum messages returned in `_thread` on `get_handoff(include_thread=true)`.
+const THREAD_LIMIT: usize = 50;
+/// Total body-byte budget across `_thread` before non-target messages switch to
+/// compact previews so a mega-thread cannot flood agent context.
+const THREAD_MAX_BODY_BYTES: usize = 48_000;
+/// Per-message body preview cap when `_thread` exceeds `THREAD_MAX_BODY_BYTES`.
+const THREAD_TRUNCATED_MSG_BYTES: usize = 500;
+
+/// Format a chronological thread for `_thread` on `get_handoff`.
+/// Leaves every body intact when non-target bodies fit inside
+/// `THREAD_MAX_BODY_BYTES`; otherwise truncates non-target bodies past
+/// `THREAD_TRUNCATED_MSG_BYTES` so agents always get the target in full and
+/// can fetch any truncated message with `get_handoff`.
+fn format_thread(
+    messages: &[crate::models::handoff::Handoff],
+    target_id: uuid::Uuid,
+) -> (Vec<serde_json::Value>, bool) {
+    let other_body_bytes: usize = messages
+        .iter()
+        .filter(|m| m.id != target_id)
+        .map(|m| m.body.len())
+        .sum();
+    let compact_others = other_body_bytes > THREAD_MAX_BODY_BYTES;
+    let mut bodies_truncated = false;
+    let items = messages
+        .iter()
+        .map(|h| {
+            let body =
+                if compact_others && h.id != target_id && h.body.len() > THREAD_TRUNCATED_MSG_BYTES
+                {
+                    bodies_truncated = true;
+                    format!("{}...", truncate_str(&h.body, THREAD_TRUNCATED_MSG_BYTES))
+                } else {
+                    h.body.clone()
+                };
+            serde_json::json!({
+                "id": h.id,
+                "from_agent": h.from_agent,
+                "to_agent": h.to_agent,
+                "status": h.status,
+                "accepted_by": h.accepted_by,
+                "priority": h.priority,
+                "category": h.category,
+                "title": h.title,
+                "body": body,
+                "in_reply_to": h.in_reply_to,
+                "commit_hash": h.commit_hash,
+                "origin": h.origin,
+                "created_at": h.created_at,
+            })
+        })
+        .collect();
+    (items, bodies_truncated)
 }
 
 pub async fn handle_get_handoff(
@@ -387,15 +476,85 @@ pub async fn handle_get_handoff(
         Err(_) => return error_result(&format!("Invalid UUID: {}", p.handoff_id)),
     };
 
-    match crate::repo::handoff_repo::get_handoff(&brain.pool, id).await {
+    let handoff = match crate::repo::handoff_repo::get_handoff(&brain.pool, id).await {
         Ok(Some(handoff))
             if vis.can_see_handoff(&handoff.from_agent, handoff.to_agent.as_deref()) =>
         {
-            json_result(&handoff)
+            handoff
         }
-        Ok(_) => not_found("Handoff", &p.handoff_id),
-        Err(e) => error_result(&format!("Database error: {e}")),
+        Ok(_) => return not_found("Handoff", &p.handoff_id),
+        Err(e) => return error_result(&format!("Database error: {e}")),
+    };
+
+    if p.include_thread.unwrap_or(false) {
+        let mut messages = match crate::repo::handoff_repo::get_visible_thread(
+            &brain.pool,
+            id,
+            vis.party(),
+            THREAD_LIMIT as i64 + 1,
+        )
+        .await
+        {
+            Ok(v) => v,
+            Err(e) => return error_result(&format!("Database error: {e}")),
+        };
+        let thread_truncated = messages.len() > THREAD_LIMIT;
+        if thread_truncated {
+            let drop_n = messages.len() - THREAD_LIMIT;
+            messages.drain(..drop_n);
+        }
+        let (thread_items, bodies_truncated) = format_thread(&messages, id);
+        let mut value = match serde_json::to_value(&handoff) {
+            Ok(v) => v,
+            Err(_) => return json_result(&handoff),
+        };
+        if let Some(obj) = value.as_object_mut() {
+            obj.insert(
+                "_thread".to_string(),
+                serde_json::Value::Array(thread_items),
+            );
+            if thread_truncated {
+                obj.insert("_thread_truncated".to_string(), true.into());
+            }
+            if bodies_truncated {
+                obj.insert("_thread_bodies_truncated".to_string(), true.into());
+            }
+        }
+        return json_result(&value);
     }
+
+    let mut replies = match crate::repo::handoff_repo::list_direct_replies(
+        &brain.pool,
+        id,
+        vis.party(),
+        DIRECT_REPLIES_LIMIT as i64 + 1,
+    )
+    .await
+    {
+        Ok(v) => v,
+        Err(e) => return error_result(&format!("Database error: {e}")),
+    };
+    if replies.is_empty() {
+        return json_result(&handoff);
+    }
+    let has_more = replies.len() > DIRECT_REPLIES_LIMIT;
+    if has_more {
+        let drop_n = replies.len() - DIRECT_REPLIES_LIMIT;
+        replies.drain(..drop_n);
+    }
+    let mut value = match serde_json::to_value(&handoff) {
+        Ok(v) => v,
+        Err(_) => return json_result(&handoff),
+    };
+    if let Some(obj) = value.as_object_mut() {
+        if let Ok(arr) = serde_json::to_value(&replies) {
+            obj.insert("_replies".to_string(), arr);
+        }
+        if has_more {
+            obj.insert("_replies_has_more".to_string(), true.into());
+        }
+    }
+    json_result(&value)
 }
 
 pub async fn handle_accept_handoff(
@@ -510,7 +669,7 @@ pub async fn handle_list_handoffs(
     if let Err(msg) = crate::validation::validate_option(
         status.as_deref(),
         "status",
-        crate::validation::HANDOFF_STATUSES,
+        crate::validation::LIST_HANDOFF_STATUSES,
     ) {
         return error_result(&msg);
     }
@@ -636,10 +795,92 @@ mod tests {
     fn list_handoffs_accepts_legacy_machine_aliases() {
         let params: ListHandoffsParams = serde_json::from_value(serde_json::json!({
             "from_machine": "Claude-Laptop",
-            "to_machine": "Codex-Buildbox"
+            "to_machine": "Gemini-Server"
         }))
         .unwrap();
         assert_eq!(params.from_agent.as_deref(), Some("Claude-Laptop"));
-        assert_eq!(params.to_agent.as_deref(), Some("Codex-Buildbox"));
+        assert_eq!(params.to_agent.as_deref(), Some("Gemini-Server"));
+    }
+
+    #[test]
+    fn unbound_warning_distinguishes_machine_producers() {
+        let known = vec!["Claude-Laptop".to_string(), "Gemini-Server".to_string()];
+        let producers = vec!["Monitor-Host".to_string()];
+
+        assert!(unbound_recipient_warning(&known, &producers, "Claude-Laptop").is_none());
+
+        let producer_msg = unbound_recipient_warning(&known, &producers, "monitor-host")
+            .expect("machine producer must warn specifically");
+        assert!(producer_msg.contains("machine producer"));
+        assert!(producer_msg.contains("notify note"));
+        assert!(producer_msg.contains("Claude-Laptop"));
+
+        let unknown_msg = unbound_recipient_warning(&known, &producers, "Typo-Agent")
+            .expect("unknown slug must warn");
+        assert!(unknown_msg.contains("no credential on this deployment"));
+        assert!(!unknown_msg.contains("machine producer"));
+    }
+
+    #[test]
+    fn format_thread_truncates_non_target_bodies_only_past_budget() {
+        use chrono::Utc;
+        use uuid::Uuid;
+
+        let mk = |body: String| crate::models::handoff::Handoff {
+            id: Uuid::now_v7(),
+            from_agent: "Claude-Laptop".into(),
+            to_agent: Some("Gemini-Server".into()),
+            status: "completed".into(),
+            accepted_by: None,
+            priority: "normal".into(),
+            category: "action".into(),
+            title: "msg".into(),
+            body,
+            context: Some(serde_json::json!({"ignored": true})),
+            in_reply_to: None,
+            commit_hash: None,
+            origin: "agent".into(),
+            dedupe_key: None,
+            repeat_count: 0,
+            created_at: Utc::now(),
+            updated_at: Utc::now(),
+        };
+
+        // Small thread stays intact; context is omitted.
+        let a = mk("short body a".into());
+        let b = mk("short body b".into());
+        let (items, truncated) = format_thread(&[a.clone(), b.clone()], b.id);
+        assert!(!truncated);
+        assert_eq!(items.len(), 2);
+        assert_eq!(items[0]["body"], "short body a");
+        assert!(items[0].get("context").is_none());
+
+        // A large target handoff alone must not force compaction of short replies.
+        let huge_target = mk("t".repeat(60_000));
+        let short_reply = mk("r".repeat(600));
+        let (items, truncated) =
+            format_thread(&[huge_target.clone(), short_reply.clone()], huge_target.id);
+        assert!(!truncated);
+        assert_eq!(items[0]["body"].as_str().unwrap().len(), 60_000);
+        assert_eq!(items[1]["body"].as_str().unwrap().len(), 600);
+
+        // Oversized non-target bodies keep target full and compact long non-target messages.
+        let big_other_1 = mk("x".repeat(30_000));
+        let big_other_2 = mk("z".repeat(25_000));
+        let big_target = mk("y".repeat(30_000));
+        let (items, truncated) = format_thread(
+            &[big_other_1.clone(), big_target.clone(), big_other_2.clone()],
+            big_target.id,
+        );
+        assert!(truncated);
+        assert_eq!(
+            items[0]["body"].as_str().unwrap().len(),
+            THREAD_TRUNCATED_MSG_BYTES + 3
+        );
+        assert_eq!(items[1]["body"].as_str().unwrap().len(), 30_000);
+        assert_eq!(
+            items[2]["body"].as_str().unwrap().len(),
+            THREAD_TRUNCATED_MSG_BYTES + 3
+        );
     }
 }

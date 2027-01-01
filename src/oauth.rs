@@ -1747,19 +1747,20 @@ mod tests {
     async fn oauth_identity_and_restrictions_survive_the_real_rmcp_transport() {
         use crate::tools::OpsBrain;
         use rmcp::transport::streamable_http_server::{
-            session::local::LocalSessionManager, StreamableHttpServerConfig, StreamableHttpService,
+            session::never::NeverSessionManager, StreamableHttpServerConfig, StreamableHttpService,
         };
 
         // Every tested refusal must happen before touching this lazy pool.
         let pool = sqlx::postgres::PgPoolOptions::new()
             .connect_lazy("postgresql://unused:unused@127.0.0.1:1/unused")
             .unwrap();
-        let mcp: StreamableHttpService<OpsBrain, LocalSessionManager> = StreamableHttpService::new(
-            move || Ok(OpsBrain::new(pool.clone())),
+        let brain = OpsBrain::new(pool);
+        let mcp: StreamableHttpService<OpsBrain, NeverSessionManager> = StreamableHttpService::new(
+            move || Ok(brain.clone()),
             Default::default(),
             StreamableHttpServerConfig::default()
-                .with_json_response(true)
-                .with_sse_keep_alive(None),
+                .with_legacy_session_mode(false)
+                .with_json_response(true),
         );
         let auth = AuthState {
             main_token: Some(MAIN_TOKEN.into()),
@@ -1777,31 +1778,26 @@ mod tests {
                     oauth_bearer_auth,
                 ));
         let token = signed(&claims());
-        let request = |body: Value, session: Option<&str>| {
+        let request = |body: Value, version: Option<&str>| {
             let mut builder = Request::post("/mcp")
                 .header(header::HOST, "localhost")
                 .header(header::AUTHORIZATION, format!("Bearer {token}"))
                 .header(header::CONTENT_TYPE, "application/json")
                 .header(header::ACCEPT, "application/json, text/event-stream");
-            if let Some(session) = session {
-                builder = builder
-                    .header("mcp-session-id", session)
-                    .header("mcp-protocol-version", "2025-11-25");
+            if let Some(version) = version {
+                builder = builder.header("mcp-protocol-version", version);
             }
             builder.body(Body::from(body.to_string())).unwrap()
         };
         let init = app.clone().oneshot(request(json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"oauth-fixture","version":"1"}}}), None)).await.unwrap();
         assert_eq!(init.status(), StatusCode::OK);
-        let session = init.headers()["mcp-session-id"]
-            .to_str()
-            .unwrap()
-            .to_string();
+        assert!(init.headers().get("mcp-session-id").is_none());
         to_bytes(init.into_body(), 64 * 1024).await.unwrap();
         let initialized = app
             .clone()
             .oneshot(request(
                 json!({"jsonrpc":"2.0","method":"notifications/initialized"}),
-                Some(&session),
+                Some("2025-11-25"),
             ))
             .await
             .unwrap();
@@ -1818,7 +1814,7 @@ mod tests {
                 "excluded from client data",
             ),
         ] {
-            let response = tokio::time::timeout(Duration::from_secs(2), app.clone().oneshot(request(json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":name,"arguments":arguments}}), Some(&session))))
+            let response = tokio::time::timeout(Duration::from_secs(2), app.clone().oneshot(request(json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":name,"arguments":arguments}}), Some("2025-11-25"))))
                 .await.expect("guard must reject before any database call").unwrap();
             assert_eq!(response.status(), StatusCode::OK);
             let body = to_bytes(response.into_body(), 64 * 1024).await.unwrap();

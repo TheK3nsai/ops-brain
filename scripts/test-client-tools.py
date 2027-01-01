@@ -178,6 +178,22 @@ class SmokeTests(unittest.TestCase):
         self.assertEqual(client.session, "fixture-session")
         self.assertEqual(client.opener.request.get_header("Authorization"), "Bearer fixture-token")
 
+    def test_stateless_json_sends_protocol_version_without_session_id(self):
+        client = smoke.MCP("https://example.com/mcp", "fixture-token")
+        client.opener = Opener(Response(
+            b'{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2025-11-25"}}',
+            {"Content-Type": "application/json"}))
+        client.send("initialize", {"protocolVersion": "2025-11-25", "capabilities": {},
+                                   "clientInfo": {"name": "test", "version": "1"}})
+        self.assertEqual(client.protocol_version, "2025-11-25")
+        self.assertIsNone(client.session)
+        client.opener = Opener(Response(
+            b'{"jsonrpc":"2.0","id":2,"result":{"tools":[]}}',
+            {"Content-Type": "application/json"}))
+        self.assertEqual(client.send("tools/list"), {"tools": []})
+        self.assertEqual(client.opener.request.get_header("Mcp-protocol-version"), "2025-11-25")
+        self.assertIsNone(client.opener.request.get_header("Mcp-session-id"))
+
     def test_errors_do_not_echo_upstream_data(self):
         client = smoke.MCP("https://example.com/mcp", "fixture-token")
         client.opener = Opener(Response(

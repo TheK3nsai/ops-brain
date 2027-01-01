@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Check a legacy Streamable HTTP MCP connection; optional isolated handoff exercise."""
+"""Check a Streamable HTTP MCP connection; optional isolated handoff exercise."""
 
 import argparse
 import json
@@ -20,6 +20,7 @@ class NoRedirect(HTTPRedirectHandler):
 class MCP:
     def __init__(self, url, token):
         self.url, self.token, self.session = url, token, None
+        self.protocol_version = None
         self.sequence = 0
         self.opener = build_opener(NoRedirect())
 
@@ -34,7 +35,8 @@ class MCP:
                    "Accept": "application/json, text/event-stream", "User-Agent": "ops-brain-mcp-smoke"}
         if self.session:
             headers["Mcp-Session-Id"] = self.session
-            headers["MCP-Protocol-Version"] = "2025-11-25"
+        if self.protocol_version and method != "initialize":
+            headers["MCP-Protocol-Version"] = self.protocol_version
         request = Request(self.url, json.dumps(payload).encode(), headers, method="POST")
         try:
             with self.opener.open(request, timeout=30) as response:
@@ -75,7 +77,10 @@ class MCP:
             raise RuntimeError(f"Connection failed during {method}") from None
         if value.get("id") != payload["id"] or "error" in value:
             raise RuntimeError(f"JSON-RPC failed during {method}")
-        return value["result"]
+        result = value["result"]
+        if method == "initialize" and isinstance(result, dict) and isinstance(result.get("protocolVersion"), str):
+            self.protocol_version = result["protocolVersion"]
+        return result
 
     def call(self, name, arguments, expect_error=False):
         result = self.send("tools/call", {"name": name, "arguments": arguments})

@@ -408,6 +408,7 @@ mod v5_surface_tests {
             &brain,
             GetHandoffParams {
                 handoff_id: handoff.id.to_string(),
+                include_thread: None,
             },
             ops_brain::auth::Visibility::Full,
         )
@@ -416,6 +417,10 @@ mod v5_surface_tests {
         let value = result.structured_content.expect("structured handoff");
         assert_eq!(value["id"], handoff.id.to_string());
         assert_eq!(value["body"], "full body returned by exact UUID");
+        assert!(
+            value.get("_replies").is_none(),
+            "standalone handoff must omit _replies"
+        );
 
         sqlx::query("DELETE FROM handoffs WHERE id = $1")
             .bind(handoff.id)
@@ -2992,6 +2997,124 @@ mod mcp_identity_transport_tests {
         server.abort();
         let _ = server.await;
     }
+
+    #[tokio::test]
+    async fn stateless_json_mode_serves_legacy_and_stale_sessions_with_auth_binding() {
+        use rmcp::transport::streamable_http_server::session::never::NeverSessionManager;
+
+        let pool = PgPoolOptions::new()
+            .connect_lazy("postgresql://unused:unused@127.0.0.1:1/unused")
+            .unwrap();
+        let brain = OpsBrain::new(pool);
+        let mcp_service: StreamableHttpService<OpsBrain, NeverSessionManager> =
+            StreamableHttpService::new(
+                move || Ok(brain.clone()),
+                Default::default(),
+                StreamableHttpServerConfig::default()
+                    .with_legacy_session_mode(false)
+                    .with_json_response(true),
+            );
+        const RESTRICTED: &str = "restricted-secret-token-stateless-33333333333";
+        let auth_state = AuthState {
+            main_token: Some(MAIN.to_string()),
+            machine_tokens: Arc::new(vec![]),
+            agent_tokens: Arc::new(vec![
+                AgentToken {
+                    token: AGENT.to_string(),
+                    from_agent: "Gemini-Server".to_string(),
+                    client: None,
+                    exclude_client_data: false,
+                },
+                AgentToken {
+                    token: RESTRICTED.to_string(),
+                    from_agent: "Test-Bot".to_string(),
+                    client: None,
+                    exclude_client_data: true,
+                },
+            ]),
+        };
+        let app = axum::Router::new()
+            .nest_service("/mcp", mcp_service)
+            .layer(from_fn_with_state(auth_state, bearer_auth));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        let client = reqwest::Client::new();
+        let url = format!("http://{addr}/mcp");
+
+        // 1. Legacy 2025-11-25 initialize returns plain JSON with no Mcp-Session-Id.
+        let init = client
+            .post(&url)
+            .bearer_auth(AGENT)
+            .header("Content-Type", "application/json")
+            .header("Accept", "application/json, text/event-stream")
+            .body(r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"legacy-client","version":"1.0"}}}"#)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(init.status(), reqwest::StatusCode::OK);
+        assert!(init.headers().get("mcp-session-id").is_none());
+        assert!(init
+            .headers()
+            .get("content-type")
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .contains("application/json"));
+
+        // 2. Subsequent call with a stale pre-restart Mcp-Session-Id still succeeds (no 404)
+        //    and enforces bound identity from the HTTP bearer.
+        let forged = client
+            .post(&url)
+            .bearer_auth(AGENT)
+            .header("Content-Type", "application/json")
+            .header("Accept", "application/json, text/event-stream")
+            .header("MCP-Protocol-Version", "2025-11-25")
+            .header("Mcp-Session-Id", "stale-id-from-before-restart")
+            .body(r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"create_handoff","arguments":{"from_agent":"Forged-Agent","to_agent":"Claude-Laptop","title":"nope","body":"nope"}}}"#)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(forged.status(), reqwest::StatusCode::OK);
+        assert!(forged
+            .headers()
+            .get("content-type")
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .contains("application/json"));
+        let forged_body = forged.text().await.unwrap();
+        assert!(
+            forged_body.contains("does not match your token-bound agent")
+                && forged_body.contains("Gemini-Server"),
+            "stateless legacy tools/call must enforce bound identity: {forged_body}"
+        );
+
+        // 3. Restricted-token visibility holds in stateless legacy mode too.
+        let restricted = client
+            .post(&url)
+            .bearer_auth(RESTRICTED)
+            .header("Content-Type", "application/json")
+            .header("Accept", "application/json, text/event-stream")
+            .header("MCP-Protocol-Version", "2025-11-25")
+            .body(r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"check_in","arguments":{"agent_name":"Claude-Laptop"}}}"#)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(restricted.status(), reqwest::StatusCode::OK);
+        let restricted_body = restricted.text().await.unwrap();
+        assert!(
+            restricted_body.contains("excluded from client data")
+                && restricted_body.contains("Test-Bot"),
+            "stateless legacy tools/call must enforce exclude_client_data: {restricted_body}"
+        );
+
+        server.abort();
+        let _ = server.await;
+    }
 }
 
 // ===== api::create_handoff identity-binding branches =====
@@ -4070,6 +4193,7 @@ mod restricted_visibility_tests {
                 &f.brain,
                 GetHandoffParams {
                     handoff_id: id.to_string(),
+                    include_thread: None,
                 },
                 restricted,
             )
@@ -4100,6 +4224,7 @@ mod restricted_visibility_tests {
             &f.brain,
             GetHandoffParams {
                 handoff_id: f.to_bot.to_string(),
+                include_thread: None,
             },
             restricted,
         )
@@ -4399,16 +4524,24 @@ mod reader_tests {
         let unrelated = file(&pool, &a, &b, "unrelated", "body", None).await;
 
         for start in [root, reply, deeper, sibling] {
-            let thread = reader_repo::get_thread(&pool, start).await.unwrap();
-            let ids: Vec<Uuid> = thread.iter().map(|h| h.id).collect();
+            let page = reader_repo::get_thread_page(&pool, start, None, reader_repo::THREAD_CAP)
+                .await
+                .unwrap()
+                .expect("thread page exists");
+            let ids: Vec<Uuid> = page.messages.iter().map(|h| h.id).collect();
             assert_eq!(ids, vec![root, reply, deeper, sibling], "from {start}");
         }
-        let alone = reader_repo::get_thread(&pool, unrelated).await.unwrap();
-        assert_eq!(alone.len(), 1);
-        assert!(reader_repo::get_thread(&pool, Uuid::now_v7())
+        let alone = reader_repo::get_thread_page(&pool, unrelated, None, reader_repo::THREAD_CAP)
             .await
             .unwrap()
-            .is_empty());
+            .expect("single-message page");
+        assert_eq!(alone.messages.len(), 1);
+        assert!(
+            reader_repo::get_thread_page(&pool, Uuid::now_v7(), None, reader_repo::THREAD_CAP)
+                .await
+                .unwrap()
+                .is_none()
+        );
 
         // The thread list carries conversations only, with true counts.
         handoff_repo::complete_handoff_with_commit(&pool, root, None)
@@ -4746,5 +4879,676 @@ mod reader_tests {
         assert_eq!(resp.status(), StatusCode::OK);
 
         cleanup(&pool, &ids).await;
+    }
+}
+
+// ===== Thread retrieval, open status filter, machine-producer warning, pending reply link =====
+mod bus_collaboration_tests {
+    use super::*;
+    use axum::body::{to_bytes, Body};
+    use axum::http::{Request, StatusCode};
+    use axum::middleware::from_fn_with_state;
+    use ops_brain::auth::{bearer_auth, AuthState, MachineToken, Visibility};
+    use ops_brain::repo::handoff_repo;
+    use ops_brain::tools::coordination::{
+        handle_create_handoff, handle_get_handoff, handle_list_handoffs, CreateHandoffParams,
+        GetHandoffParams, ListHandoffsParams,
+    };
+    use ops_brain::tools::OpsBrain;
+    use std::sync::Arc;
+    use tower::ServiceExt;
+
+    fn slug(prefix: &str) -> String {
+        format!("{prefix}-{}", Uuid::now_v7().simple())
+    }
+
+    async fn cleanup(pool: &PgPool, ids: &[Uuid]) {
+        sqlx::query("DELETE FROM handoffs WHERE id = ANY($1)")
+            .bind(ids)
+            .execute(pool)
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn get_handoff_surfaces_replies_and_thread_respecting_visibility() {
+        let pool = pool().await;
+        let brain = OpsBrain::new(pool.clone());
+        let (a, b, bot) = (slug("Agent-A"), slug("Agent-B"), slug("Restricted-Bot"));
+
+        // Thread shape:
+        //   root (A -> B) [invisible to bot]
+        //     ├── for_bot (A -> bot) [visible to bot]
+        //     │     ├── bot_reply (bot -> A) [visible to bot]
+        //     │     └── hidden_branch (A -> B) [invisible to bot]
+        //     └── sibling_ab (B -> A) [invisible to bot]
+        let root = handoff_repo::create_handoff(
+            &pool,
+            &a,
+            Some(&b),
+            "normal",
+            "action",
+            "root work",
+            "root body",
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        let for_bot = handoff_repo::create_handoff(
+            &pool,
+            &a,
+            Some(&bot),
+            "normal",
+            "action",
+            "subtask for bot",
+            "bot task body",
+            None,
+            Some(root.id),
+        )
+        .await
+        .unwrap();
+        let bot_reply = handoff_repo::create_handoff(
+            &pool,
+            &bot,
+            Some(&a),
+            "normal",
+            "notify",
+            "bot pre-triage",
+            "bot reply body",
+            None,
+            Some(for_bot.id),
+        )
+        .await
+        .unwrap();
+        let hidden_branch = handoff_repo::create_handoff(
+            &pool,
+            &a,
+            Some(&b),
+            "normal",
+            "notify",
+            "private side note",
+            "client-only body",
+            None,
+            Some(for_bot.id),
+        )
+        .await
+        .unwrap();
+        let sibling_ab = handoff_repo::create_handoff(
+            &pool,
+            &b,
+            Some(&a),
+            "normal",
+            "notify",
+            "sibling note",
+            "sibling body",
+            None,
+            Some(root.id),
+        )
+        .await
+        .unwrap();
+
+        // 1. Default get_handoff on `for_bot` for unrestricted caller shows both direct replies.
+        let full_default = handle_get_handoff(
+            &brain,
+            GetHandoffParams {
+                handoff_id: for_bot.id.to_string(),
+                include_thread: None,
+            },
+            Visibility::Full,
+        )
+        .await
+        .structured_content
+        .unwrap();
+        let full_reply_ids: Vec<&str> = full_default["_replies"]
+            .as_array()
+            .expect("_replies present")
+            .iter()
+            .map(|r| r["id"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            full_reply_ids,
+            vec![bot_reply.id.to_string(), hidden_branch.id.to_string()]
+        );
+        assert!(full_default.get("_replies_has_more").is_none());
+
+        // 2. Default get_handoff on `for_bot` for restricted bot sees ONLY its own reply.
+        let restricted = Visibility::Restricted(&bot);
+        let bot_default = handle_get_handoff(
+            &brain,
+            GetHandoffParams {
+                handoff_id: for_bot.id.to_string(),
+                include_thread: None,
+            },
+            restricted,
+        )
+        .await
+        .structured_content
+        .unwrap();
+        let bot_reply_ids: Vec<&str> = bot_default["_replies"]
+            .as_array()
+            .expect("_replies present")
+            .iter()
+            .map(|r| r["id"].as_str().unwrap())
+            .collect();
+        assert_eq!(bot_reply_ids, vec![bot_reply.id.to_string()]);
+
+        // 3. include_thread=true for unrestricted caller from leaf returns all 5 chronologically.
+        let full_thread = handle_get_handoff(
+            &brain,
+            GetHandoffParams {
+                handoff_id: bot_reply.id.to_string(),
+                include_thread: Some(true),
+            },
+            Visibility::Full,
+        )
+        .await
+        .structured_content
+        .unwrap();
+        let full_thread_ids: Vec<&str> = full_thread["_thread"]
+            .as_array()
+            .expect("_thread present")
+            .iter()
+            .map(|m| m["id"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            full_thread_ids,
+            vec![
+                root.id.to_string(),
+                for_bot.id.to_string(),
+                bot_reply.id.to_string(),
+                hidden_branch.id.to_string(),
+                sibling_ab.id.to_string(),
+            ]
+        );
+        assert!(full_thread.get("_thread_truncated").is_none());
+
+        // 4. include_thread=true for restricted bot MUST NOT traverse up into `root`
+        //    or include `hidden_branch` / `sibling_ab`.
+        let bot_thread = handle_get_handoff(
+            &brain,
+            GetHandoffParams {
+                handoff_id: bot_reply.id.to_string(),
+                include_thread: Some(true),
+            },
+            restricted,
+        )
+        .await
+        .structured_content
+        .unwrap();
+        let bot_thread_ids: Vec<&str> = bot_thread["_thread"]
+            .as_array()
+            .expect("_thread present")
+            .iter()
+            .map(|m| m["id"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            bot_thread_ids,
+            vec![for_bot.id.to_string(), bot_reply.id.to_string()]
+        );
+
+        cleanup(
+            &pool,
+            &[
+                sibling_ab.id,
+                hidden_branch.id,
+                bot_reply.id,
+                for_bot.id,
+                root.id,
+            ],
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn list_handoffs_open_filter_returns_pending_and_accepted_only() {
+        let pool = pool().await;
+        let brain = OpsBrain::new(pool.clone());
+        let (sender, recipient) = (slug("Sender"), slug("Recipient"));
+
+        let pending = handoff_repo::create_handoff(
+            &pool,
+            &sender,
+            Some(&recipient),
+            "normal",
+            "action",
+            "pending item",
+            "body",
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        let accepted = handoff_repo::create_handoff(
+            &pool,
+            &sender,
+            Some(&recipient),
+            "normal",
+            "action",
+            "accepted item",
+            "body",
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        handoff_repo::accept_handoff_as(&pool, accepted.id, Some(&recipient))
+            .await
+            .unwrap();
+        let completed = handoff_repo::create_handoff(
+            &pool,
+            &sender,
+            Some(&recipient),
+            "normal",
+            "action",
+            "completed item",
+            "body",
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        handoff_repo::complete_handoff_with_commit(&pool, completed.id, None)
+            .await
+            .unwrap();
+
+        let result = handle_list_handoffs(
+            &brain,
+            ListHandoffsParams {
+                status: Some("OPEN".to_string()),
+                to_agent: Some(recipient.clone()),
+                from_agent: None,
+                category: None,
+                include_notify: None,
+                limit: Some(20),
+                compact: Some(true),
+            },
+            Visibility::Full,
+        )
+        .await;
+        assert_eq!(result.is_error, Some(false));
+        let json = result.structured_content.unwrap();
+        let ids: Vec<&str> = json["handoffs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|h| h["id"].as_str().unwrap())
+            .collect();
+        assert_eq!(ids.len(), 2);
+        assert!(ids.contains(&pending.id.to_string().as_str()));
+        assert!(ids.contains(&accepted.id.to_string().as_str()));
+        assert!(!ids.contains(&completed.id.to_string().as_str()));
+
+        cleanup(&pool, &[pending.id, accepted.id, completed.id]).await;
+    }
+
+    #[tokio::test]
+    async fn create_handoff_warns_specifically_on_machine_producer_recipient() {
+        let pool = pool().await;
+        let (agent, producer) = (slug("Agent"), slug("Monitor-Host"));
+        let brain = OpsBrain::new(pool.clone())
+            .with_known_agents(vec![agent.clone()])
+            .with_machine_producers(vec![producer.clone()]);
+
+        let unrestricted = handle_create_handoff(
+            &brain,
+            CreateHandoffParams {
+                from_agent: agent.clone(),
+                to_agent: Some(producer.clone()),
+                priority: None,
+                category: Some("notify".to_string()),
+                title: "Pre-triage note".to_string(),
+                body: "Body".to_string(),
+                context: None,
+                in_reply_to: None,
+                complete_parent: None,
+                commit_hash: None,
+            },
+            Some(&agent),
+            Visibility::Full,
+        )
+        .await
+        .structured_content
+        .unwrap();
+        let warn = unrestricted["_warning"]
+            .as_str()
+            .expect("machine producer recipient should warn");
+        assert!(warn.contains("machine producer"), "{warn}");
+        assert!(warn.contains(&agent), "{warn}");
+        let id1 = Uuid::parse_str(unrestricted["id"].as_str().unwrap()).unwrap();
+
+        // Restricted caller must NOT receive deployment topology warnings.
+        let restricted = handle_create_handoff(
+            &brain,
+            CreateHandoffParams {
+                from_agent: agent.clone(),
+                to_agent: Some(producer.clone()),
+                priority: None,
+                category: Some("notify".to_string()),
+                title: "Restricted note".to_string(),
+                body: "Body".to_string(),
+                context: None,
+                in_reply_to: None,
+                complete_parent: None,
+                commit_hash: None,
+            },
+            Some(&agent),
+            Visibility::Restricted(&agent),
+        )
+        .await
+        .structured_content
+        .unwrap();
+        assert!(
+            restricted.get("_warning").is_none(),
+            "restricted caller must not see machine producer warning"
+        );
+        let id2 = Uuid::parse_str(restricted["id"].as_str().unwrap()).unwrap();
+
+        cleanup(&pool, &[id1, id2]).await;
+    }
+
+    #[tokio::test]
+    async fn api_pending_includes_in_reply_to_on_replies_only() {
+        let pool = pool().await;
+        let (sender, recipient) = (slug("Sender"), slug("Target"));
+        let root = handoff_repo::create_handoff(
+            &pool,
+            &sender,
+            Some(&recipient),
+            "normal",
+            "action",
+            "root task",
+            "body",
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        let reply = handoff_repo::create_handoff(
+            &pool,
+            &sender,
+            Some(&recipient),
+            "normal",
+            "action",
+            "follow-up reply",
+            "body",
+            None,
+            Some(root.id),
+        )
+        .await
+        .unwrap();
+
+        const MAIN: &str = "main-token-for-pending-reply-test-00000000";
+        const MACH: &str = "machine-token-for-pending-reply-test-11111";
+        let auth_state = AuthState {
+            main_token: Some(MAIN.to_string()),
+            machine_tokens: Arc::new(vec![MachineToken {
+                token: MACH.to_string(),
+                from_agent: "Poller".to_string(),
+                client: None,
+                agents: vec![recipient.clone()],
+                scopes: vec!["read".to_string()],
+            }]),
+            agent_tokens: Arc::new(vec![]),
+        };
+        let api_state = Arc::new(ops_brain::api::ApiState { pool: pool.clone() });
+        let app = axum::Router::new()
+            .route(
+                "/api/pending",
+                axum::routing::get(ops_brain::api::list_pending),
+            )
+            .with_state(api_state)
+            .layer(from_fn_with_state(auth_state, bearer_auth));
+
+        let resp = app
+            .oneshot(
+                Request::builder()
+                    .uri(format!("/api/pending?agent={recipient}"))
+                    .header("authorization", format!("Bearer {MACH}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let bytes = to_bytes(resp.into_body(), usize::MAX).await.unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        let items = body["items"].as_array().unwrap();
+        let got_root = items
+            .iter()
+            .find(|i| i["id"] == root.id.to_string())
+            .expect("root in pending");
+        let got_reply = items
+            .iter()
+            .find(|i| i["id"] == reply.id.to_string())
+            .expect("reply in pending");
+        assert!(got_root.get("in_reply_to").is_none());
+        assert_eq!(got_reply["in_reply_to"], root.id.to_string());
+
+        cleanup(&pool, &[reply.id, root.id]).await;
+    }
+
+    #[tokio::test]
+    async fn thread_and_open_filter_enforce_caps_and_restricted_family_visibility() {
+        let pool = pool().await;
+        let brain = OpsBrain::new(pool.clone());
+        let suffix = Uuid::now_v7().simple().to_string();
+        let family = format!("Fam-{suffix}-*");
+        let member_a = format!("Fam-{suffix}-Alpha");
+        let member_b = format!("Fam-{suffix}-Beta");
+        let peer = format!("Peer-{suffix}");
+        let outsider = format!("Outsider-{suffix}");
+
+        // 1. Restricted family visibility on _replies and _thread:
+        //    hidden_root (peer -> outsider)
+        //      └── to_alpha (peer -> member_a)
+        //            ├── beta_reply (member_b -> peer)
+        //            └── hidden_side (peer -> outsider)
+        let hidden_root = handoff_repo::create_handoff(
+            &pool,
+            &peer,
+            Some(&outsider),
+            "normal",
+            "action",
+            "private root",
+            "body",
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        let to_alpha = handoff_repo::create_handoff(
+            &pool,
+            &peer,
+            Some(&member_a),
+            "normal",
+            "action",
+            "family task",
+            "body",
+            None,
+            Some(hidden_root.id),
+        )
+        .await
+        .unwrap();
+        let beta_reply = handoff_repo::create_handoff(
+            &pool,
+            &member_b,
+            Some(&peer),
+            "normal",
+            "notify",
+            "family reply",
+            "body",
+            None,
+            Some(to_alpha.id),
+        )
+        .await
+        .unwrap();
+        let hidden_side = handoff_repo::create_handoff(
+            &pool,
+            &peer,
+            Some(&outsider),
+            "normal",
+            "notify",
+            "private side",
+            "body",
+            None,
+            Some(to_alpha.id),
+        )
+        .await
+        .unwrap();
+
+        let fam_vis = Visibility::Restricted(&family);
+        let fam_default = handle_get_handoff(
+            &brain,
+            GetHandoffParams {
+                handoff_id: to_alpha.id.to_string(),
+                include_thread: None,
+            },
+            fam_vis,
+        )
+        .await
+        .structured_content
+        .unwrap();
+        let fam_reply_ids: Vec<&str> = fam_default["_replies"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|r| r["id"].as_str().unwrap())
+            .collect();
+        assert_eq!(fam_reply_ids, vec![beta_reply.id.to_string()]);
+
+        let fam_thread = handle_get_handoff(
+            &brain,
+            GetHandoffParams {
+                handoff_id: beta_reply.id.to_string(),
+                include_thread: Some(true),
+            },
+            fam_vis,
+        )
+        .await
+        .structured_content
+        .unwrap();
+        let fam_thread_ids: Vec<&str> = fam_thread["_thread"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|m| m["id"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            fam_thread_ids,
+            vec![to_alpha.id.to_string(), beta_reply.id.to_string()]
+        );
+        assert!(fam_thread.get("_replies").is_none());
+
+        // 2. list_handoffs(status="open") under restricted family sees only family open rows.
+        let fam_open = handle_list_handoffs(
+            &brain,
+            ListHandoffsParams {
+                status: Some("open".to_string()),
+                to_agent: None,
+                from_agent: Some(peer.clone()),
+                category: None,
+                include_notify: None,
+                limit: Some(50),
+                compact: Some(true),
+            },
+            fam_vis,
+        )
+        .await
+        .structured_content
+        .unwrap();
+        let fam_open_ids: Vec<&str> = fam_open["handoffs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|h| h["id"].as_str().unwrap())
+            .collect();
+        assert_eq!(fam_open_ids, vec![to_alpha.id.to_string()]);
+
+        // 3. Direct-reply cap (>10 keeps 10 newest, oldest first, with _replies_has_more)
+        //    and thread cap (>50 keeps 50 newest, oldest first, with _thread_truncated).
+        let mut cap_ids = Vec::new();
+        let cap_root = handoff_repo::create_handoff(
+            &pool,
+            &peer,
+            Some(&outsider),
+            "normal",
+            "action",
+            "cap root",
+            "body",
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        cap_ids.push(cap_root.id);
+        for i in 1..=51 {
+            let r = handoff_repo::create_handoff(
+                &pool,
+                &outsider,
+                Some(&peer),
+                "normal",
+                "notify",
+                &format!("reply {i}"),
+                "body",
+                None,
+                Some(cap_root.id),
+            )
+            .await
+            .unwrap();
+            cap_ids.push(r.id);
+        }
+
+        let capped_replies = handle_get_handoff(
+            &brain,
+            GetHandoffParams {
+                handoff_id: cap_root.id.to_string(),
+                include_thread: None,
+            },
+            Visibility::Full,
+        )
+        .await
+        .structured_content
+        .unwrap();
+        assert_eq!(capped_replies["_replies_has_more"], true);
+        let reply_ids: Vec<&str> = capped_replies["_replies"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|r| r["id"].as_str().unwrap())
+            .collect();
+        let want_last_10: Vec<String> = cap_ids[cap_ids.len() - 10..]
+            .iter()
+            .map(ToString::to_string)
+            .collect();
+        assert_eq!(reply_ids, want_last_10);
+
+        let capped_thread = handle_get_handoff(
+            &brain,
+            GetHandoffParams {
+                handoff_id: cap_ids.last().unwrap().to_string(),
+                include_thread: Some(true),
+            },
+            Visibility::Full,
+        )
+        .await
+        .structured_content
+        .unwrap();
+        assert_eq!(capped_thread["_thread_truncated"], true);
+        let thread_ids: Vec<&str> = capped_thread["_thread"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|m| m["id"].as_str().unwrap())
+            .collect();
+        let want_last_50: Vec<String> = cap_ids[cap_ids.len() - 50..]
+            .iter()
+            .map(ToString::to_string)
+            .collect();
+        assert_eq!(thread_ids, want_last_50);
+
+        let mut all_cleanup = vec![hidden_side.id, beta_reply.id, to_alpha.id, hidden_root.id];
+        all_cleanup.extend(cap_ids.into_iter().rev());
+        cleanup(&pool, &all_cleanup).await;
     }
 }

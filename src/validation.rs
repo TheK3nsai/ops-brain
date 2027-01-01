@@ -132,6 +132,7 @@ where
 }
 
 pub const HANDOFF_STATUSES: &[&str] = &["pending", "accepted", "completed", "merged"];
+pub const LIST_HANDOFF_STATUSES: &[&str] = &["open", "pending", "accepted", "completed", "merged"];
 pub const HANDOFF_PRIORITIES: &[&str] = &["low", "normal", "high", "critical"];
 pub const HANDOFF_CATEGORIES: &[&str] = &["action", "notify"];
 pub const BRIEFING_TYPES: &[&str] = &["daily", "weekly"];
@@ -346,6 +347,9 @@ mod tests {
     fn all_handoff_statuses_valid() {
         for s in HANDOFF_STATUSES {
             assert!(validate_required(s, "status", HANDOFF_STATUSES).is_ok());
+        }
+        for s in LIST_HANDOFF_STATUSES {
+            assert!(validate_option(Some(s), "status", LIST_HANDOFF_STATUSES).is_ok());
         }
     }
 
